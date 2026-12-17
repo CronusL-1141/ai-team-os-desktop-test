@@ -115,8 +115,10 @@ def archive_release(program, tag: str) -> ReleasedInstall:
 
 def _register_editable(program, source: Path, python: Path, project: dict) -> None:
     """Supply local Python registration for the archived source without running pip."""
+    # Isolated mode ignores PYTHONUTF8, so select the pipe encoding on the command line.
     user_site = subprocess.check_output(
-        [*program.prefix, str(python), "-I", "-S", "-B", "-c", "import site; print(site.getusersitepackages())"],
+        [*program.prefix, str(python), "-I", "-S", "-B", "-X", "utf8", "-c",
+         "import site; print(site.getusersitepackages())"],
         cwd=program.work, env=program.env,
         timeout=10, encoding="utf-8",
     ).strip()
@@ -130,7 +132,7 @@ def _register_editable(program, source: Path, python: Path, project: dict) -> No
     (site / "_editable_impl_ai_team_os.pth").write_text(str(source / "src") + "\n", encoding="utf-8")
     # Unlike the archived installer, the registered command runs with normal site discovery.
     imported = subprocess.check_output(
-        [*program.prefix, str(python), "-B", "-c", "import aiteam; print(aiteam.__file__)"],
+        [*program.prefix, str(python), "-B", "-X", "utf8", "-c", "import aiteam; print(aiteam.__file__)"],
         cwd=program.work, env=program.env, timeout=10, encoding="utf-8",
     ).strip()
     assert Path(imported).samefile(source / "src/aiteam/__init__.py"), imported

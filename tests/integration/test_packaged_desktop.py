@@ -157,7 +157,7 @@ class Program:
         script = ("import sys; from pathlib import Path; from aiteam.runtime.registry import load; "
                   "print(load(Path(sys.argv[1])).model_dump_json())")
         return json.loads(subprocess.check_output(
-            [*self.prefix, str(layout.interpreter(active)), "-I", "-B", "-c", script, str(self.db)],
+            [*self.prefix, str(layout.interpreter(active)), "-I", "-B", "-X", "utf8", "-c", script, str(self.db)],
             cwd=self.work, env=self.env, stdin=subprocess.DEVNULL, timeout=30, text=True, encoding="utf-8",
         ))
 
@@ -709,7 +709,7 @@ def _temporary_source(program, version):
             path.write_text(original.replace(old, f'{field} = "{version}"'), encoding="utf-8")
     python = Path(sys.executable).resolve()
     probe = subprocess.run([*program.prefix, str(python), "-m", "site", "--user-site"], env=program.env,
-                           cwd=program.work, check=True, timeout=20, text=True, capture_output=True)
+                           cwd=program.work, check=True, timeout=20, encoding="utf-8", capture_output=True)
     site = Path(probe.stdout.strip()).resolve()
     assert site.is_relative_to(program.home)
     metadata = site / f"ai_team_os-{version}.dist-info/METADATA"
