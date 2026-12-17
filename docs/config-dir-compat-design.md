@@ -170,6 +170,8 @@
 
 **API 这个机器级进程怎么看配置目录（附带决策）。** API 是一个由任意会话拉起、服务所有会话的长进程，`scrub_session_env` 刻意保留 `CLAUDE_CONFIG_DIR` 给它；于是 (b6) 那 8 处（projects/、sessions/、teams/、jobs/）和 (b4) 的模板目录读的都是**拉起它的那个会话的配置目录**。多套并存时这是分脑：由搬走后目录里的会话拉起的 API，会拿那套目录去解析默认目录下会话的 projects。推荐分两步：近期（第 3 批）由 hook 的 SessionStart facts 与 MCP 请求头把会话的 `config_dir` 带给 API，API 按请求解析，自身环境只作缺省；`/os-doctor` 在此之前先报「本会话配置目录 ≠ API 的配置目录」。这一步不需要维护者单独拍板，列在这里是因为它改变 `session_env.py` 文档化的保留清单（§10 第 4 条）。
 
+API 记住的「会话 → 配置目录」（`api/cc_config_scope.py`）原先只在进程内存里，API 重启后要等各会话下一次开口或调用工具才重新获知。2026-12-07 维护者裁定改为落库：存进本机表 `cc_session_config_dirs`（会话 id、目录、最后见到的时刻），API 重启后保留；先查内存再查库，首次见到或目录变了才写，写时顺手清掉 30 天没见过的行；hook 事件报的目录只在实时事件通过去重之后记，补投的事件一律不记。按会话读目录的功能（请求绑定、在场判定、以后的推送寻址）都从这里取，默认目录不再靠 API 自己的环境兜底才认得出。目录仍只用来读，表只在本机，不同步。
+
 ### 4.3 插件装法与源码装法怎么区分；orphan 与 /os-doctor 怎么判
 
 **区分依据（按会话实际读的配置目录）：**
@@ -302,7 +304,7 @@ codex_home(self_locate=False) -> Path
 #        库离家、MCP 落错配置、orphan 误报；任务 5160c89c / b7d973fd）──
 ```
 
-- **扫描范围**：`src/aiteam`、`plugin`、`scripts`、`install.py` 的 `*.py`；`plugin/commands/*.md`、`plugin/skills/**/*.md`；`scripts/*.sh`。不扫 `tests/`（判据与对照实现）、`docs/`、README、CHANGELOG。
+- **扫描范围**：`src/aiteam`、`plugin`、`scripts`、`install.py` 的 `*.py`；`plugin/commands/*.md`、`plugin/skills/**/*.md`、本仓库项目级技能 `.claude/skills/**/*.md`；`scripts/*.sh`。不扫 `tests/`（判据与对照实现）、`docs/`、README、CHANGELOG。
 - **模式**（任一命中即计 1 行）：`Path.home() / ".claude"`、`expanduser("~/.claude`、`"~/.claude/`、`.claude.json`、`expanduser("~"), ".claude"`、`Path.home() / ".codex"`、`expanduser("~/.codex`、`"~/.codex`、`".aiteam"`、`$HOME/.claude`、`~/.aiteam`。注释与文案一并计入（文案本来就要改，棘轮负责过渡）。
 - **允许名单**：`plugin/hooks/hook_core.py`、`src/aiteam/hooks/hook_core.py`、`plugin/harness/codex/hooks/hook_core.py`，三份各自的命中数必须相等（I1 已保证字节相等，这里是防扫描器失效的交叉校验），且每份 ≤ 4 行（`LEGACY_DATA_DIR`、`DEFAULT_DATA_DIR`、`~/.claude`、`~/.codex` 四个常量）。
 - **棘轮**：脚本内 `I30_MAX=<n>`；名单外命中数 > n → 红；< n → warn「把 I30_MAX 降到 <实际数>」（防止棘轮只升不降而失效）；= n → 绿。第 0 批写入 n = 当前计数（约 220，含注释、Markdown 与 sh），每批合入时降，第 4 批后 n = 0。

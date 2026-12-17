@@ -8,8 +8,8 @@ offered to sessions started in that folder.
 The detector only looks again when a session starts in that folder, so a folder
 nobody returns to would keep its notice open for good. Three ways close it:
 
-* the user declines through the MCP tool (``dismiss_project_registration``) or
-  the Dashboard: dismissed;
+* the user declines in the session (``dismiss_project_registration``, or
+  ``notice_dismiss`` on the key): dismissed;
 * a project is created or re-rooted over the folder (``clear_registered``):
   cleared, for the root and every folder below it;
 * ``sweep`` on demand: a folder that no longer exists is cleared, and one not
@@ -22,11 +22,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from aiteam.atomic_write import write_text_atomically
 from aiteam.clock import utc_now
 from aiteam.services.notices.detectors import DetectContext, Finding, Scope
 from aiteam.services.notices.install_kind import os_data_dir
@@ -123,18 +123,7 @@ def dismiss_dir_sync(cwd: str) -> dict:
     if normalized not in dismissed:
         dismissed.append(normalized)
     data = {"dismissed": dismissed, "updated_at": utc_now().isoformat()}
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp",
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(json.dumps(data, ensure_ascii=False, indent=2))
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_text_atomically(path, json.dumps(data, ensure_ascii=False, indent=2))
     return {"success": True, "dismissed_count": len(dismissed), "cwd": normalized}
 
 
@@ -159,11 +148,16 @@ class RegistrationDetector:
         return Scope(keys=(notice_key(real),))
 
     async def detect(self, ctx: DetectContext) -> list[Finding]:
-        real = str(ctx.facts.get("real_dir") or "") or await asyncio.to_thread(real_dir, ctx.cwd)
         if ctx.project_id:
             return []
-        project_id, _ = await resolve_project_id(ctx.repo, ctx.cwd)
-        if project_id or await asyncio.to_thread(is_dismissed_sync, real):
+        # Pending resolved this directory and project together. Reuse that result
+        # for registration and the per-project installation notices in this request.
+        real = str(ctx.facts.get("real_dir") or "")
+        if not real:
+            project_id, real = await resolve_project_id(ctx.repo, ctx.cwd)
+            if project_id:
+                return []
+        if await asyncio.to_thread(is_dismissed_sync, real):
             return []
         return [Finding(
             catalog_id=CATALOG_ID,

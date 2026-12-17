@@ -20,25 +20,37 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from sqlalchemy.exc import IntegrityError
 
 from aiteam import ids as row_ids
-from aiteam.api import agent_context, leader_usage, workflow_ingest
+from aiteam.api import (
+    agent_context,
+    cc_config_scope,
+    launch_arrivals,
+    leader_usage,
+    session_presence,
+    workflow_ingest,
+)
 from aiteam.api.always_load import normalize_tool_name
+from aiteam.api.channel_identity_observer import ChannelIdentityObserver
 from aiteam.api.event_bus import EventBus
+from aiteam.api.project_context import registered_directory
+from aiteam.api.wake_push.observer import WakePushObserver
 from aiteam.clock import ensure_utc, utc_now
 from aiteam.services import codex_rollout_usage, token_attribution, transcript_path
 from aiteam.services.agent_identity import pick_reusable_row
 from aiteam.services.agent_liveness import automatic_offline_at, source_activity_time
 from aiteam.services.dispatch_capture import DISPATCH_TOOLS, dispatch_records
-from aiteam.services.usage_buckets import as_buckets
+from aiteam.services.usage_buckets import as_claude_buckets
 from aiteam.single_flight import BackgroundJob, KeyedSingleFlight
 from aiteam.storage.agent_dispatches import AgentDispatchRepository
 from aiteam.storage.repository import StorageRepository
 from aiteam.storage.usage_buckets import UsageBucketStore
 from aiteam.text_safety import clean_text
 from aiteam.types import (
+    Agent,
     AgentStatus,
     EventType,
     HarnessId,
@@ -46,7 +58,7 @@ from aiteam.types import (
     UnattributedReason,
     WorkflowRun,
 )
-from aiteam.usage_tally import BucketRow
+from aiteam.usage_tally import PricedBucketRow
 
 # Agent standardized prompt template path
 _TEMPLATE_PATH = (
@@ -66,6 +78,9 @@ WORKFLOW_AGENT_TYPE = "workflow-subagent"
 # snapshot and spawn an orphan team (2026-07 task f8207497). Matches link_extract._WF_RE's
 # bounded convention.
 _WF_RUN_ID_RE = re.compile(r"wf_[0-9a-z]+(?:-[0-9a-z]+)?", re.IGNORECASE)
+
+# The longest file path a Codex hook may report (a transcript, its Codex home).
+_MAX_PATH_CHARS = 2048
 
 # Workflow 脚本的「非代码面」：行/块注释 + 三种字符串字面量。静态数 agent( 与动态节点
 # 前先剥掉它，否则 prompt 正文里写的 "agent(" / ".map(" 会被算进计划数——实测 178 个
@@ -201,6 +216,7 @@ BACKGROUND_DRAIN_TIMEOUT_SECONDS = 3.0
 # 末次 SubagentStop 之后也不再有它的事件，这两笔被取消就停在上一次的值。
 # backfill_token_usage.py 只写从未测量过的行（tokens_measured_at 为空）。
 _CANCELLED_JOB_RECOVERY: dict[str, str] = {
+    "launch_arrival": "the next marked prompt can bind a launch still waiting for its session",
     "leader-usage": (
         "recomputed by the session's next Stop/SessionStart/PostCompact capture; a cancelled "
         "SessionEnd capture comes back only if the session resumes, or via "
@@ -248,6 +264,20 @@ def _file_signature(path: str) -> tuple[int, int] | None:
     return st.st_size, st.st_mtime_ns
 
 
+def _reported_codex_home(payload: dict) -> str | None:
+    """The absolute, bounded home reported by the target's Codex hook."""
+    home = payload.get("codex_home_dir")
+    if not isinstance(home, str) or len(home) > _MAX_PATH_CHARS or "\x00" in home or not Path(home).is_absolute():
+        return None
+    return home
+
+
+def _root_thread(payload: dict) -> bool:
+    """A redelivered Codex event is the root thread's when its agent is none or the session itself."""
+    agent_id = payload.get("agent_id")
+    return not agent_id or agent_id == payload.get("session_id")
+
+
 def _payload_harness(payload: dict) -> HarnessId:
     """Which harness a hook event came from, for labelling the rows it creates.
 
@@ -273,6 +303,7 @@ _DEFERRED_JOBS: ContextVar[list[tuple[tuple[str, str], BackgroundJob, bool]] | N
 # 事件都并上这个字段，事后可按它审计。值里带着处理这份载荷的 task：后台作业另起 task、
 # 继承的是 context 副本，它们的事件不是这份载荷直接产生的，不打标。
 GUARDRAIL_FLAGS_FIELD = "guardrail_flags"
+CODEX_UNREAD_CAPABLE = "_codex_unread_capable"
 _GUARDRAIL_FLAGS: ContextVar[tuple[asyncio.Task | None, list[str]] | None] = ContextVar(
     "hook_guardrail_flags", default=None
 )
@@ -349,8 +380,11 @@ def parse_hook_replay(value: object, now: datetime) -> HookReplay | None:
     return HookReplay(origin_at=origin or now, attempt=attempt, origin_valid=origin is not None)
 
 
-_HOOK_REPLAY: ContextVar[tuple[asyncio.Task | None, HookReplay] | None] = ContextVar(
-    "hook_replay", default=None
+# The hook this task is handling: its redelivery marker (None for a live event) and
+# when it arrived. Its time is fixed on arrival, so work that waits (a lock, a Leader
+# row) still dates it by when it happened, and two events keep their order.
+_HOOK_HANDLED: ContextVar[tuple[asyncio.Task | None, HookReplay | None, datetime] | None] = ContextVar(
+    "hook_handled", default=None
 )
 
 
@@ -410,7 +444,9 @@ class HookTranslator:
         # transcript 解析全进程同一时刻只占一个线程：解析是纯 Python CPU 活，多条
         # 并行只会互抢 GIL，把事件循环每次拿回 GIL 的等待成倍拉长。
         self._parse_slot = asyncio.Semaphore(1)
-        self._codex_identity_lock = asyncio.Lock()
+        # A root and its children share an identity boundary. Unrelated threads can
+        # proceed while that root is being registered. Waiters keep the lock alive.
+        self._codex_identity_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # CC 会话的 Leader 行在会话第一次有动作时才建（见 _ensure_session_leader）。
         # 同一会话的并行工具调用会同时带来多个「第一次」，建行串行化；已确认有
         # Leader 行的会话记在进程内，之后的事件不再查库（丢了只是多查一次）。
@@ -418,6 +454,8 @@ class HookTranslator:
         self._sessions_with_leader: set[str] = set()
         self._codex_usage_claims: dict[str, float] = {}
         self._codex_recovered_paths: dict[str, tuple[str | None, str]] = {}
+        self._channel_identity = ChannelIdentityObserver(repo, self._resolve_project_id_by_cwd)
+        self._wake_push = WakePushObserver(repo)
 
     async def drain(self, timeout: float | None = None, *, leave_leftovers: bool = False) -> bool:
         """Wait for background hook work (usage capture, reconcile) to settle.
@@ -469,15 +507,17 @@ class HookTranslator:
     @staticmethod
     def _replay() -> HookReplay | None:
         """The redelivery marker of the hook this task is handling, if any."""
-        active = _HOOK_REPLAY.get()
+        active = _HOOK_HANDLED.get()
         if active is not None and active[0] is asyncio.current_task():
             return active[1]
         return None
 
     def _event_time(self) -> datetime:
-        """When the hook being handled happened: its origin time if redelivered, else now."""
-        replay = self._replay()
-        return replay.origin_at if replay is not None else utc_now()
+        """When the hook being handled happened: its origin time if redelivered, else when it arrived."""
+        active = _HOOK_HANDLED.get()
+        if active is None or active[0] is not asyncio.current_task():
+            return utc_now()
+        return active[1].origin_at if active[1] is not None else active[2]
 
     async def handle_event(self, payload: dict) -> dict:
         """Unified event handling entry point.
@@ -485,6 +525,7 @@ class HookTranslator:
         Records guardrail flags on the events it emits, and handles a redelivered
         (``_hook_replay``) hook in replay mode; see HOOK_REPLAY_FIELD.
         """
+        arrived = utc_now()
         replay = None
         if HOOK_REPLAY_FIELD in payload:
             if payload.get("harness") == HarnessId.CODEX:
@@ -502,7 +543,7 @@ class HookTranslator:
             )
         if replay is not None and payload.get("hook_event_name") not in REPLAYABLE_EVENTS:
             return {"status": "skipped", "reason": "replay_unsupported_event"}
-        replay_token = _HOOK_REPLAY.set((asyncio.current_task(), replay)) if replay else None
+        handled = _HOOK_HANDLED.set((asyncio.current_task(), replay, arrived))
         try:
             flags = payload.get(GUARDRAIL_FLAGS_FIELD)
             if not flags:
@@ -514,16 +555,29 @@ class HookTranslator:
             finally:
                 _GUARDRAIL_FLAGS.reset(token)
         finally:
-            if replay_token is not None:
-                _HOOK_REPLAY.reset(replay_token)
+            _HOOK_HANDLED.reset(handled)
 
     async def _handle_event(self, payload: dict) -> dict:
         """Dispatch one hook payload to its handler."""
-        # Set per-request cwd for project matching (NOT persistent — safe for multi-session)
-        self._current_event_cwd = payload.get("cwd", "")
+        # The folder of a live event's transcript is its session's now; kept here, past the
+        # route's dedupe. A redelivered event may be from before the session moved.
+        if self._replay() is None:
+            await cc_config_scope.keep(payload.get("session_id"),
+                                       cc_config_scope.folder_of_transcript(payload.get("transcript_path")))
         event_name = payload.get("hook_event_name", "")
-        if payload.get("harness") == HarnessId.CODEX:
-            observation = self._codex_observation(payload)
+        harness = _payload_harness(payload)
+        observation = self._codex_observation(payload) if harness == HarnessId.CODEX else None
+        can_display_hint = payload.pop(CODEX_UNREAD_CAPABLE, False)
+        hint_recipient = None
+        if event_name in launch_arrivals.EVENTS and self._replay() is None:
+            launch = await launch_arrivals.observe(
+                self.repo, payload, harness=harness, observation=observation, at=self._event_time(),
+            )
+            if launch is not None and harness == HarnessId.CODEX:
+                payload = {**payload, "cwd": launch.cwd}
+        # Set per-request cwd after resolving an arriving Codex session's directory.
+        self._current_event_cwd = payload.get("cwd", "")
+        if harness == HarnessId.CODEX:
             lifecycle = {"SessionStart", "SessionEnd", "SubagentStart", "SubagentStop", "Stop"}
             if observation is None:
                 if event_name in lifecycle:
@@ -537,13 +591,24 @@ class HookTranslator:
                             result["liveness_reason"] = "offline_requires_fresh_activity"
                     return result
                 payload = {**payload, "agent_type": ""}
+                if payload.get("_codex_completion_replay") is True:
+                    await self._channel_identity.observe_completion_replay(payload, at=self._event_time())
+                    await self._wake_push.observe(payload, main=_root_thread(payload), at=self._event_time())
             else:
-                async with self._codex_identity_lock:
+                async with self._codex_identity_lock(observation["root_session_id"]):
                     actor = await self._observe_codex_actor(payload, observation)
                 if actor is None:
                     return {"status": "skipped", "reason": "codex_identity_unresolved"}
                 child = observation["parent_thread_id"] is not None
+                if (can_display_hint and event_name == "PostToolUse" and self._replay() is None
+                        and not child and observation["source_kind"] == "cli"):
+                    hint_recipient = actor
                 payload = {**payload, "agent_type": actor.name if child else ""}
+                await self._channel_identity.observe(payload, main=not child, at=self._event_time())
+                await self._wake_push.observe(payload, main=not child, at=self._event_time())
+                if (event_name == "SessionStart" and payload.get("source") == "resume"
+                        and not child and observation["source_kind"] == "cli" and self._replay() is None):
+                    await self._wake_push.resumed(actor)
                 if event_name in {"SessionStart", "SubagentStart"}:
                     start_liveness_reason = None
                     if actor.status == AgentStatus.OFFLINE and not child and actor.role == "leader":
@@ -594,10 +659,20 @@ class HookTranslator:
             # Any CC event but a session's opening or closing is the session at work:
             # its Leader row must exist before the handler looks for it.
             await self._ensure_session_leader(payload)
+        if handler and event_name != "SessionEnd" and payload.get("harness") != HarnessId.CODEX:
+            # A session's channel identity from its first event, SessionStart included
+            # (only the identity: the Leader row keeps waiting for the first activity).
+            await self._channel_identity.observe(payload, main=not payload.get("agent_id"), at=self._event_time())
+            await self._wake_push.observe(payload, main=not payload.get("agent_id"), at=self._event_time())
         if handler:
             deferred = _DEFERRED_JOBS.set([])
             try:
-                return await handler(payload)
+                result = await handler(payload)
+                if hint_recipient is not None and result.get("completion_recorded") is True:
+                    hint = await self._wake_push.tool_hint(hint_recipient, payload)
+                    if hint is not None:
+                        result["codex_unread_hint"] = hint
+                return result
             finally:
                 # 处理抛错也照样起跑：用量已按调度记了节流账，SessionEnd 的终测正是
                 # 为了"即便后面的清理抛错也已经在路上"才排在最前。
@@ -639,7 +714,7 @@ class HookTranslator:
                 return None
             for key, limit in (
                 ("agent_name", 200), ("agent_role", 200), ("model", 200),
-                ("transcript_path", 2048), ("cli_version", 100),
+                ("transcript_path", _MAX_PATH_CHARS), ("cli_version", 100),
             ):
                 value = observation[key]
                 if not isinstance(value, str) or len(value) > limit or "\x00" in value:
@@ -652,12 +727,54 @@ class HookTranslator:
         except (ValueError, TypeError, KeyError):
             return None
 
-    async def _observe_codex_actor(self, payload: dict, observation: dict):
+    def schedule_codex_launch_prompt(
+        self, *, session_id: str, cwd: str, metadata: dict, at: datetime,
+    ) -> None:
+        """Observe a launch from the prompt's existing notice request."""
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "harness": HarnessId.CODEX,
+            "session_id": session_id,
+            "cwd": cwd,
+            "launch_id": metadata.get("launch_id"),
+            "codex_observation": metadata.get("codex_observation"),
+            "codex_home_dir": metadata.get("codex_home_dir"),
+        }
+        observation = self._codex_observation(payload)
+        if observation is None:
+            return
+        # Identity work can wait for another thread or for a database writer.
+        # It must not hold up the prompt's time-limited notice response.
+        async def arrive() -> None:
+            await self._observe_codex_launch_prompt(payload, observation, at)
+
+        self._schedule(("launch_arrival", session_id), arrive)
+
+    def _codex_identity_lock(self, root_id: str) -> asyncio.Lock:
+        """The lock that serializes identity work for one Codex root and its children."""
+        return self._codex_identity_locks.setdefault(root_id, asyncio.Lock())
+
+    async def _observe_codex_launch_prompt(self, payload: dict, observation: dict, at: datetime) -> None:
+        row = await launch_arrivals.observe(self.repo, payload, harness=HarnessId.CODEX, observation=observation, at=at)
+        if row is None:
+            return
+        payload["cwd"] = row.cwd
+        try:
+            # The opening telemetry may have been missed. The first matched prompt
+            # can establish the same root identity and name without another turn event.
+            async with self._codex_identity_lock(observation["root_session_id"]):
+                actor = await self._observe_codex_actor(payload, observation)
+            if actor is not None:
+                await self._channel_identity.observe(payload, main=True, at=at)
+        except Exception as error:  # noqa: BLE001 - an arrival may not fail the prompt's notices
+            logger.warning("Could not establish launched Codex identity (%s)", type(error).__name__)
+
+    async def _observe_codex_actor(self, payload: dict, observation: dict) -> Agent | None:
         """Bind exact native actors; children never take the session-Leader path."""
         actor_id = observation["actor_id"]
         root_id = observation["root_session_id"]
         parent_id = observation["parent_thread_id"]
-        roots = [agent for agent in await self.repo.find_agents_by_session(root_id) if agent.role == "leader"]
+        roots = await self.repo.find_session_leaders(root_id)
         if len(roots) > 1:
             return None
         root = roots[0] if roots else None
@@ -739,22 +856,52 @@ class HookTranslator:
                         and actor.transcript_path == repair[1] and observation[source] == repair[0]):
                     continue
                 fields[target] = observation[source]
-        if created:
-            fields.update(status="busy", last_active_at=utc_now())
+        live = self._replay() is None
+        if live and parent_id is None:
+            fields.update(await self._codex_root_presence_fields(payload, actor))
+            if ("codex_home_dir" in payload or payload.get("hook_event_name") == "SessionStart"
+                    or "codex_host_pid" in fields):
+                # Never attach a previous host's directory to a new process generation.
+                fields["codex_home_dir"] = _reported_codex_home(payload)
         updates = {key: value for key, value in fields.items() if getattr(actor, key) != value}
+        # A root first seen during replay keeps its default waiting state.
+        if created and (live or parent_id is not None):
+            updates.update(status="busy", last_active_at=utc_now())
         return await self.repo.update_agent(actor.id, **updates) if updates else actor
+
+    async def _codex_root_presence_fields(self, payload: dict, actor: Agent) -> dict[str, object]:
+        """Capture a live root's host and refresh activity missing from later handlers."""
+        parent_pid = payload.get("codex_parent_pid")
+        host = None
+        if parent_pid is not None:
+            host = await asyncio.to_thread(session_presence.codex_host_process, parent_pid)
+        # A resumed thread can have a different host even when this lookup is inconclusive.
+        pid, started_at = host if host is not None else (None, None)
+        fields: dict[str, object] = {}
+        if (pid, started_at) != (actor.codex_host_pid, actor.codex_host_started_at):
+            fields.update(codex_host_pid=pid, codex_host_started_at=started_at)
+        event = payload.get("hook_event_name")
+        # Tool handlers touch activity. A waiting start compares against the previous timestamp.
+        if event in {"PreToolUse", "PostToolUse", "PostToolUseFailure"} or (
+            event == "SessionStart" and actor.status == AgentStatus.WAITING
+        ):
+            return fields
+        observed_at = self._event_time()
+        if actor.last_active_at is None or observed_at > ensure_utc(actor.last_active_at):
+            fields["last_active_at"] = observed_at
+        return fields
 
     async def _repair_codex_legacy_root_team(self, actor, payload: dict, root_id: str):
         """Repair only the old short-name collision, without reopening another root's team."""
+        if (actor.cc_tool_use_id or actor.source != "hook"
+                or actor.status not in (AgentStatus.BUSY, AgentStatus.WAITING)
+                or payload.get("hook_event_name") not in {"SessionStart", "PreToolUse", "PostToolUse"}):
+            return actor
         legacy = await self.repo.get_team(actor.team_id)
         owner = legacy.config.get("owner_session_id") if legacy is not None else None
         if (legacy is None or legacy.name != f"session-{root_id[:8]}"
                 or legacy.config.get("kind") != "session" or not isinstance(owner, str)
-                or owner == root_id or owner[:8] != root_id[:8]
-                or actor.source != "hook" or actor.cc_tool_use_id
-                or actor.status not in (AgentStatus.BUSY, AgentStatus.WAITING)):
-            return actor
-        if payload.get("hook_event_name") not in {"SessionStart", "PreToolUse", "PostToolUse"}:
+                or owner == root_id or owner[:8] != root_id[:8]):
             return actor
         source_time, _ = source_activity_time(payload.get("source_observed_at"), utc_now())
         project_id = await self._resolve_project_id_by_cwd(payload.get("cwd", ""))
@@ -1770,8 +1917,8 @@ class HookTranslator:
                     or tool_input.get("description", "")
                     or str(tool_input)[:200]
                 )
-            for field in self._SUMMARY_FIELDS.get(tool_name, ()):
-                value = tool_input.get(field)
+            for key in self._SUMMARY_FIELDS.get(tool_name, ()):
+                value = tool_input.get(key)
                 if value:
                     return str(value)[:200]
             return (
@@ -2788,9 +2935,15 @@ class HookTranslator:
         cwd_norm = (cwd or "").replace("\\", "/").rstrip("/").lower()
         if not cwd_norm:
             return None
+        projects = await self.repo.list_projects()
+        project, _ = await asyncio.to_thread(registered_directory, cwd, projects)
+        if project is not None:
+            return project.id
+        # A historical hook can name a removed worktree or another platform's
+        # directory. Preserve the original text match when it cannot be resolved.
         best_id: str | None = None
         best_len = -1
-        for proj in await self.repo.list_projects():
+        for proj in projects:
             rp = (proj.root_path or "").replace("\\", "/").rstrip("/").lower()
             if rp and (cwd_norm == rp or cwd_norm.startswith(rp + "/")) and len(rp) > best_len:
                 best_id = proj.id
@@ -2918,7 +3071,7 @@ class HookTranslator:
         """The time-bucketed usage ledger, over the repository's database."""
         return UsageBucketStore(self.repo.db_url)
 
-    async def _record_usage_buckets(self, agent_id: str, rows: Iterable[BucketRow]) -> None:
+    async def _record_usage_buckets(self, agent_id: str, rows: Iterable[PricedBucketRow]) -> None:
         """Write a Claude Code agent's buckets (the parse's rows) ahead of its agents row.
 
         Ahead, so a crash in between leaves the row unmeasured and the next measurement
@@ -2927,8 +3080,10 @@ class HookTranslator:
         row's own update: the ledger is new, the row's usage is what attribution reads.
         """
         try:
-            buckets = as_buckets(rows)
-            await self._usage_buckets.write_agent(agent_id, harness=HarnessId.CLAUDE_CODE, buckets=buckets)
+            buckets, pricing = as_claude_buckets(rows)
+            await self._usage_buckets.write_agent(
+                agent_id, harness=HarnessId.CLAUDE_CODE, buckets=buckets, pricing=pricing,
+            )
         except Exception:  # noqa: BLE001 - see above
             logger.warning("usage buckets not written (agent=%s)", agent_id[:8], exc_info=True)
 

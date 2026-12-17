@@ -12,35 +12,26 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from sqlite3 import Connection as SQLiteConnection
 
 from sqlalchemy import text
+from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
 )
+from sqlalchemy.schema import CreateIndex
 
-from aiteam.paths import DB_NAME, os_data_dir
+from aiteam.clock import utc_now
+from aiteam.database_path import default_db_path as default_db_path
+from aiteam.database_path import resolve_database, sqlite_url
+from aiteam.storage import schema_generation
 from aiteam.storage.engine_pool import engine_pool
-from aiteam.storage.models import Base
+from aiteam.storage.models import CHANNEL_CURRENT_NAME_INDEX, CODEX_HINT_PENDING_INDEX, Base
 from aiteam.sync.changelog import reinstall_change_triggers
 from aiteam.sync.tables import ORIGIN_COLUMN, SYNCED_TABLES
 
 logger = logging.getLogger(__name__)
-
-
-def default_db_path() -> Path:
-    """The database file the OS uses, without creating anything.
-
-    ``AITEAM_DB_PATH`` (non-empty) names the file exactly; otherwise it is
-    ``aiteam.db`` in the OS data directory (``aiteam.paths``). Raises
-    ``DataDirMissing`` when there is no data directory: run time never creates
-    one, because an empty database would read as "no data"
-    (docs/config-dir-compat-design.md §2, §5.1).
-    """
-    override = os.environ.get("AITEAM_DB_PATH")
-    if override:
-        return Path(override).expanduser()
-    return os_data_dir() / DB_NAME
 
 
 def _default_db_url() -> str:
@@ -50,10 +41,14 @@ def _default_db_url() -> str:
     isolated database; its parent directory may be created (§5.2). The default
     location is only resolved: its directory is never created here.
     """
-    db_path = default_db_path()
+    configured = default_db_path()
+    if configured == Path(":memory:"):
+        return sqlite_url(configured)
+    db_path = resolve_database(configured)
+    url = sqlite_url(db_path)
     if os.environ.get("AITEAM_DB_PATH"):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    return f"sqlite+aiosqlite:///{db_path}"
+    return url
 
 
 _default_url: str | None = None
@@ -71,6 +66,15 @@ def default_db_url() -> str:
     if _default_url is None:
         _default_url = _default_db_url()
     return _default_url
+
+
+def sqlite_file(url: str) -> Path | None:
+    """The database file a SQLite URL names (``sqlite+aiosqlite:///path``); None for an
+    in-memory database or another engine."""
+    if "sqlite" not in url or "///" not in url:
+        return None
+    path = url.split("///", 1)[1]
+    return Path(path) if path and path != ":memory:" else None
 
 
 def __getattr__(name: str):
@@ -167,15 +171,28 @@ async def unit_of_work(
             _unit_of_work.reset(token)
 
 
-async def begin_write(session: AsyncSession) -> None:
+async def begin_write(session: AsyncSession, *, wait_s: float | None = None) -> None:
     """Take the write lock now (BEGIN IMMEDIATE), for a read-modify-write.
 
-    Inside a unit of work the lock is already held and a BEGIN would fail, so this
-    is then a no-op.
+    ``wait_s``: wait at most this long for a lock someone else holds, then raise
+    (OperationalError, "database is locked") instead of waiting out the busy
+    timeout; for a write a request can do without. Inside a unit of work the lock is
+    already held and a BEGIN would fail, so this is then a no-op.
     """
     if _unit_of_work.get() is not None and _unit_of_work.get()[1] is session:
         return
-    await session.execute(text("BEGIN IMMEDIATE"))
+    if wait_s is None:
+        await session.execute(text("BEGIN IMMEDIATE"))
+        return
+    busy = (await session.execute(text("PRAGMA busy_timeout"))).scalar_one()
+    restore = text(f"PRAGMA busy_timeout = {int(busy)}")
+    await session.execute(text(f"PRAGMA busy_timeout = {round(wait_s * 1000)}"))
+    try:
+        await session.execute(text("BEGIN IMMEDIATE"))
+    except Exception:  # not a cancellation: that one takes the connection with it
+        await session.execute(restore)
+        raise
+    await session.execute(restore)
 
 
 COLUMNS_TO_ENSURE: list[tuple[str, str, str]] = [
@@ -311,6 +328,20 @@ COLUMNS_TO_ENSURE: list[tuple[str, str, str]] = [
     # 信道未读：消息的归属项目，未读判定按项目隔离以免读错项目的信。历史行留 NULL。
     # 同批新增的 channel_read_cursors 是整张新表，走 create_all，**不**登记在此。
     ("channel_messages", "project_id", "VARCHAR(36)"),
+    ("channel_identity_declarations", "add_tasks", "JSON"),
+    ("channel_identity_declarations", "drop_tasks", "JSON"),
+    ("channel_identity_declarations", "details", "JSON"),
+    # 点名唤醒台账：写入时目标的空闲状态，旧行缺少这项观测，留 NULL。
+    ("channel_wake_deliveries", "target_idle", "BOOLEAN"),
+    # 只有正文投递能随回合推进水位。升级前的行缺少正文证据，留 NULL。
+    ("channel_wake_deliveries", "body_sent", "BOOLEAN"),
+    ("channel_wake_deliveries", "codex_wake_id", "VARCHAR(36)"),
+    ("channel_wake_deliveries", "codex_hint_pending", "BOOLEAN"),
+    ("channel_wake_deliveries", "codex_route", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    ("channel_wake_deliveries", "merged_into", "VARCHAR(64)"),
+    ("channel_wake_deliveries", "sender_session_id", "VARCHAR(256)"),
+    ("channel_wake_deliveries", "target_window_id", "VARCHAR(64)"),
+    ("channel_wake_deliveries", "queue_item_id", "VARCHAR(36)"),
     # User notices (docs/user-notice-design.md). Both tables are new and come
     # from create_all; their non-key columns are listed anyway so a database that
     # got an earlier shape of them is repaired rather than broken. NOT NULL
@@ -364,6 +395,8 @@ COLUMNS_TO_ENSURE: list[tuple[str, str, str]] = [
     ("sync_state", "registered_role", "VARCHAR(16) NOT NULL DEFAULT ''"),
     ("sync_state", "hardware_uuid", "VARCHAR(64) NOT NULL DEFAULT ''"),
     ("codex_usage_observations", "origin_seq", "INTEGER"),
+    # The thread a charge counts under (docs/usage-overview-design.md §4.4).
+    ("codex_usage_charges", "source_id", "VARCHAR(256)"),
     # Subagent execution lanes (docs/subagent-execution-lanes-design.md §6.7): the
     # dispatch record table is new and comes from create_all; its non-key columns are
     # listed so a database that got an earlier shape of it is repaired, as for notices.
@@ -378,6 +411,9 @@ COLUMNS_TO_ENSURE: list[tuple[str, str, str]] = [
     ("agent_dispatches", "body_head", "TEXT NOT NULL DEFAULT ''"),
     ("agent_dispatches", "occurred_at", "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'"),
     ("agent_dispatches", "source", "VARCHAR(16) NOT NULL DEFAULT 'hook'"),
+    ("agents", "codex_home_dir", "TEXT"),
+    ("agents", "codex_host_pid", "INTEGER"),
+    ("agents", "codex_host_started_at", "REAL"),
 ]
 
 
@@ -524,6 +560,18 @@ def _sqlite_migrate(db_path: str) -> None:
                         "Skip ALTER TABLE %s ADD COLUMN %s: %s", table, col, exc
                     )
 
+        # The channel identity upgrade runs after create_all builds the new task table.
+        if _table_exists(con, "channel_session_tasks"):
+            _migrate_channel_identity(con)
+
+        if _column_exists(con, "channel_wake_deliveries", "codex_hint_pending"):
+            hint_index = CreateIndex(CODEX_HINT_PENDING_INDEX, if_not_exists=True)
+            try:
+                con.execute(str(hint_index.compile(dialect=sqlite.dialect())))
+                con.commit()
+            except sqlite3.OperationalError as exc:
+                logger.warning("Skip Codex tool hint index: %s", exc)
+
         if _table_exists(con, "codex_usage_observations"):
             _backfill_codex_usage_observations(con)
 
@@ -563,6 +611,36 @@ def _sqlite_migrate(db_path: str) -> None:
         con.close()
 
 
+def _migrate_channel_identity(con: SQLiteConnection) -> None:
+    """Upgrade local channel identity state after create_all (single-name design §4.4)."""
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        current_names_index = CreateIndex(CHANNEL_CURRENT_NAME_INDEX, if_not_exists=True)
+        con.execute(str(current_names_index.compile(dialect=sqlite.dialect())))
+        con.execute("DROP INDEX IF EXISTS uq_channel_names_session_kind")
+        con.execute(
+            """
+            INSERT INTO channel_session_tasks (session_id, task_id, project_id, active, applied_at, source)
+            SELECT session_id, task_id, project_id, 1, COALESCE(task_applied_at, updated_at), 'upgrade'
+            FROM channel_session_identities
+            WHERE task_id IS NOT NULL AND task_id <> ''
+            ON CONFLICT (session_id, task_id) DO NOTHING
+            """
+        )
+        # The old E10 keys include a name after the colon. The new session keys
+        # use a separate prefix, even if an old declared name was literally "session".
+        con.execute(
+            """
+            UPDATE notices
+            SET status = 'cleared', cleared_at = ?
+            WHERE status IN ('active', 'snoozed')
+              AND (catalog_id = 'channel_shared_mention'
+                   OR (catalog_id = 'channel_mention' AND key GLOB 'channel_mention:*'))
+            """,
+            (utc_now().strftime("%Y-%m-%d %H:%M:%S.%f"),),
+        )
+
+
 # The payload's ISO time as the stored UtcDateTime text ("YYYY-MM-DD HH:MM:SS.ffffff").
 _JOURNAL_TIME = "json_extract(payload, '$.occurred_at')"
 _JOURNAL_OCCURRED_AT_SQL = (
@@ -579,6 +657,8 @@ _JOURNAL_INDEXES = (
     "ON codex_usage_observations (session_id, kind, seq)",
     "CREATE INDEX IF NOT EXISTS ix_codex_usage_observations_source_kind_seq "
     "ON codex_usage_observations (source_id, kind, seq)",
+    "CREATE INDEX IF NOT EXISTS ix_codex_usage_observations_counts "
+    "ON codex_usage_observations (occurred_at, session_id) WHERE kind = 'legacy'",
 )
 
 
@@ -1020,6 +1100,9 @@ def _unmarked_empty_database(sync_conn: object) -> bool:
 async def init_db(db_url: str | None = None) -> None:
     """Initialize the database and create all tables.
 
+    A database of a later schema generation than this code is refused first
+    (``SchemaTooNew``), read-only, before anything connects to it; otherwise its
+    generation is raised to this code's along with the tables (aiteam.storage.schema_generation).
     If using SQLite and the parent directory of the database file does not exist,
     the directory is created automatically. A SQLite database built here from
     nothing is stamped ``PRAGMA user_version = UTC_CLOCK_MARKER`` in the same
@@ -1031,14 +1114,10 @@ async def init_db(db_url: str | None = None) -> None:
     """
     url = db_url or default_db_url()
 
-    db_path_str = ""
-    # Ensure the directory for the SQLite database file exists
-    if "sqlite" in url:
-        # Extract file path from URL: sqlite+aiosqlite:///path/to/db
-        db_path_str = url.split("///", 1)[-1] if "///" in url else ""
-        if db_path_str:
-            db_path = Path(db_path_str)
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_file = sqlite_file(url)
+    if db_file is not None:
+        schema_generation.refuse_newer(db_file)
+        db_file.parent.mkdir(parents=True, exist_ok=True)
 
     engine = get_engine(url)
     async with engine.begin() as conn:
@@ -1050,6 +1129,8 @@ async def init_db(db_url: str | None = None) -> None:
             # existing database skips this branch and keeps the old lock-free path.
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             born_here = await conn.run_sync(_unmarked_empty_database)
+        if "sqlite" in url:
+            await conn.run_sync(schema_generation.record)
         await conn.run_sync(Base.metadata.create_all)
         if born_here:
             await conn.exec_driver_sql(f"PRAGMA user_version = {UTC_CLOCK_MARKER}")
@@ -1057,8 +1138,8 @@ async def init_db(db_url: str | None = None) -> None:
     # Idempotent column migrations (create_all won't add missing columns). They commit
     # step by step, so their row rewrites are captured like any write; the change-capture
     # triggers are reinstalled once they are done (aiteam.sync.changelog).
-    if db_path_str:
-        _sqlite_migrate(db_path_str)
+    if db_file is not None:
+        _sqlite_migrate(str(db_file))
     await reinstall_change_triggers(engine)
 
 

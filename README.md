@@ -24,7 +24,7 @@ AI Team OS is a shared operating layer for **Claude Code and Codex**. Keep tasks
 [![MCP](https://img.shields.io/badge/MCP-Protocol-orange)](https://modelcontextprotocol.io)
 [![Stars](https://img.shields.io/github/stars/CronusL-1141/AI-company?style=flat)](https://github.com/CronusL-1141/AI-company)
 
-**126** MCP tools · **275** REST endpoints · **26** dashboard pages · **8** agent templates · **42** ecosystem research tools · **38** machine-checked invariants
+**127** MCP tools · **288** REST endpoints · **27** dashboard pages · **8** agent templates · **42** ecosystem research tools · **44** machine-checked invariants
 
 ---
 
@@ -38,7 +38,7 @@ Parallel agents are useful only when you can tell who owns the work, what actual
 
 - **Tasks and handoffs**: ownership, progress memos, blockers and completion records stay on the project task wall.
 - **Project memory and reports**: retrieve earlier decisions and evidence instead of rebuilding context from scratch.
-- **Team communication**: send and read project-scoped messages across hosts, with explicit reader identities and acknowledgements.
+- **Team communication** lets sessions across hosts mention one another by current name, read their project inbox and acknowledge messages.
 - **Operational visibility**: inspect Leaders, members, tool activity and project-level totals in one Dashboard.
 
 The OS records and exposes the work. Your chosen host runs the agents, and you decide what they are authorized to do.
@@ -67,8 +67,9 @@ Shared project records and channels connect sessions while execution stays nativ
 - **One Leader per root session**: the implementation combines registered sessions with Claude file observations and labels `Claude Leader` and `Codex Leader` explicitly. Native Codex children join the parent team instead of becoming extra Leaders.
 - **Current work and history**: fresh `busy` evidence drives the current roster; waiting, closed and stale records remain available as history. Unknown source or model information stays unknown.
 - **Project and worktree visibility**: inspect current tasks, observed context and uncommitted work before handing off or continuing a session.
-- **Cross-host messages**: use `channel_send`, `channel_read` and `channel_wait` for explicit communication. A pending wait can return new messages; it does not restart an ended Codex turn.
-- **Claude Code extensions**: the existing fleet path can resume a Claude session for one turn, and installed CC hooks re-inject the session brief after compaction and support session-registry observations and background-job visibility. These execution and injection paths are not Codex features.
+- **Cross-host messages**: use `channel_send` and `channel_read` to exchange messages across hosts.
+- **Launch a session on demand**. In a registered project, run `aiteam launch codex --prompt "Summarize this project"` or open a new session from a project or task in the Dashboard. On macOS the OS tries Orca, then Terminal. On Linux it returns a command to run yourself. Settings shows the first message, its source and whether the session has checked in.
+- **Claude Code extensions**: installed CC hooks re-inject the session brief after compaction and support session-registry observations and background-job visibility. These injection paths are not Codex features.
 
 ### 2. Memory System v2 - Shared Direction and Task History
 
@@ -167,8 +168,7 @@ Coordinate native agents and peer Leaders without flattening their identities:
 - **8 agent templates** organized by the kind of work: builder, reviewer, researcher and architect, plus the meeting facilitator, two debate roles and a general team member. A project fills the templates' slots with its own rules and `aiteam agents compose` writes its project-level versions. Claude Code installs them as native templates; the Codex adapter installs builder, reviewer, researcher and architect as Codex roles.
 - **Department grouping** — Engineering / QA / Research with cross-team coordination
 - **Channel communication**: `team:` / `project:` / `global` channels with `@mention` support
-- **Cross-host messaging**: sending, reading and acknowledging use shared channels with distinct reader identities. Prompt-time unread hints have been measured on Claude Code and on Codex CLI/Desktop; the Codex hint uses structured `additionalContext`, not plain hook stdout.
-- **Explicit waiting**: `channel_wait` holds a call open and identifies initial replay, event-triggered read or final timeout read in `delivery_source`. It is separate from acknowledgement and from Claude Code's optional session watcher; it does not wake an idle Codex session after a turn ends.
+- **Cross-host messaging** gives each session one current name and one project inbox. Claude Code and Codex CLI/Desktop have shown unread hints at prompt time. Codex feeds the hint into structured `additionalContext`.
 - **Debate mode**: 4-round structured debate (Advocate→Critic→Response→Judge) via `debate_start` / `debate_code_review`
 
 ### 12. Full Transparency
@@ -179,11 +179,14 @@ Trace the observations and records behind the Dashboard:
 - **Activity Tracking**: observed agent status, current work and retained history, with explicit unknown values when evidence is missing
 - **What-If Analyzer**: compare multiple approaches before committing, with path simulation and recommendations
 
+Dashboard team reads use `GET /api/teams/dashboard/summary` for counts and cards and `GET /api/teams/dashboard/live-agents` for members of active teams. Both accept `origin` to select a node, with `origin=` selecting teams whose node was not recorded. Agent Live also accepts `project_id`.
+
 ### 13. Safety & Behavioral Enforcement
 
 OS checks complement each host's native approvals and isolation controls. Install and review the applicable host hooks rather than assuming one host's rules protect the other:
 
 - **Guardrails L1**: 7 dangerous pattern detections + PII warnings + `InputGuardrailMiddleware`
+- **Local API boundary**: the REST API has no accounts, so it listens on `127.0.0.1` only, `aiteam up` included. It answers only Host names of this machine (`localhost` and loopback addresses), which stops DNS rebinding. Requests a browser marks `Sec-Fetch-Site: cross-site` are refused whatever the method, so a page on another site cannot trigger reads that write either; for browsers without that header, a write or WebSocket handshake whose `Origin` is neither the Dashboard the API serves nor a loopback dev server is refused. Hooks, MCP and scripts send neither header and are not affected. To serve other machines, run `aiteam up --host 0.0.0.0`; any other address is refused, `::` included (it binds IPv6 only), since local hooks and MCP reach the API at `127.0.0.1`. It warns that anyone who reaches the machine can read and write; name each extra Host with `--allow-host <name>` or `AITEAM_ALLOWED_HOSTS`
 - **Claude Code dispatch reminders**: CC-specific hooks check the task wall when an Agent is dispatched with a name or team, and on the first Workflow call in a session remind you to put the overall task on the wall and write the run's output back to OS; they do not check dispatch fields such as the model
 - **Root and home directory deletion**: left to Claude Code's native dangerous-removal protection
 - **4-layer defense rule system**: 37 rules covering workflow, delegation, session, and safety layers
@@ -206,7 +209,7 @@ The OS does not require its own hosted model service:
 ### More Capabilities (legacy & secondary — still running, queryable on demand)
 
 - **Failure analysis (frozen)**: `failure_analysis`, `diagnose_task_failure` and `prompt_effectiveness` stay callable but are frozen and no longer developed.
-- **AWARE loop memory · `find_skill` 3-layer discovery (skills + integration recipes) · Prompt Registry**: see the full tool table below. The scheduler and the loop state machine were retired in favour of CC-native `Cron*` and on-demand tools (CC-is-not-always-on principle); the `wake_agent` schedule kind survives for the fleet wake subsystem.
+- **AWARE loop memory · `find_skill` 3-layer discovery (skills + integration recipes) · Prompt Registry**: see the full tool table below. The scheduler (including its last `wake_agent` schedule kind), the loop state machine and `fleet_dispatch` were retired in favour of CC-native `Cron*` and on-demand tools (CC-is-not-always-on principle).
 
 ---
 
@@ -216,15 +219,38 @@ The [shared HTTP MCP connection](src/aiteam/data/USAGE.http-mcp.md) reuses the O
 
 ## Plan Capacity and API-Equivalent Pricing
 
-The window's **Reset calculation start** button explicitly replaces its statistics anchor with the latest saved observation. It preserves usage history and monitor settings, does not trigger a capture, and survives API restarts. A later allowance reset starts a new cycle normally.
+The window's **Reset calculation start** button explicitly replaces its statistics anchor with the latest saved observation. It preserves usage history and monitor settings, does not trigger a capture, and survives API restarts. The next allowance window starts from its own beginning.
 
 An independent, versioned OpenAI price catalog supports per-request estimates through `aiteam pricing` and `/api/pricing`. It includes verified public rates, exact aliases, cache read/write prices and context/service-tier rules. Supplement a catalog and recompute the same inputs without retaining missing prices as zero. Results include price provenance, a content hash and request coverage; they are **not subscription charges**. See the [pricing guide](src/aiteam/data/USAGE.pricing.md) and [price sources](src/aiteam/data/README.pricing.md).
 
-The independent `/usage/accounts` Dashboard page shows the native **percentage used** and **estimated plan capacity in USD**, labeled **Local-sample estimate**. Identified responses use their actual model, input, cache read/write and output usage at verified Standard API rates; when native `service_tier` is recorded, logged Fast/priority tiers use the catalog Fast rate (2× Standard). Long-context bands use each request's full input, including cache, never the session total. Known dollar contributions are accumulated from the cycle anchor and compared with the same cycle's allowance change. Account attribution and request-price provenance remain separate from the prediction assumption described below. This is an API-equivalent local workload sample, not a subscription charge, cash balance, complete cross-device ledger or official fixed capacity. No request-log import or billing access is required. Existing Token attribution and Claude configuration remain unchanged. See the [account guide](src/aiteam/data/USAGE.account-usage.md).
+The independent `/usage/accounts` Dashboard page shows the native **percentage used** and **estimated plan capacity in USD**, labeled **Local-sample estimate**. Identified responses use their actual model, input, cache read/write and output usage at verified Standard API rates; when native `service_tier` is recorded, logged Fast/priority tiers use the catalog Fast rate (2× Standard). Each request is priced once, at the price list in use when it was made, and its amount then stays: a later price change applies to new requests only. Long-context bands use each request's full input, including cache, never the session total. The dollars and the percentage always cover the same interval, normally the whole allowance window. Accounts whose Codex homes link to one shared set of session logs are told apart by the allowance window each response states. This is an API-equivalent local workload sample, not a subscription charge, cash balance, complete cross-device ledger or official fixed capacity. No request-log import or billing access is required. Existing Token attribution and Claude configuration remain unchanged. See the [account guide](src/aiteam/data/USAGE.account-usage.md).
 
-Prediction starts by default after the local Codex account is verified. Users can choose a 30-second to 30-minute interval or explicitly pause prediction; saved choices survive API restarts. The estimate always compares the earliest observation in the current allowance cycle with the latest one: known API-equivalent dollars divided by the increase in percentage points, multiplied by 100. Only a rollback in the account usage percentage, which confirms that the allowance was reset, moves this anchor; a standalone `resets_at` timestamp change does not. Missing contributions count as zero for this prediction, while the original records retain their unknown or incomplete state. A 1% increase is enough; Spark usage remains separate. This is not an AI-session heartbeat and never launches a model turn.
+Allowance readings start by default after the local Codex account is verified. Users can choose a 30-second to 30-minute interval or explicitly pause them; saved choices survive API restarts. The estimate divides the API-equivalent dollars used since the allowance window began by the percentage points used since then, and multiplies by 100. An amount appears only when the session logs of that interval have been read completely: until then the card says the data is incomplete and how much is left. Requests that match no known account, or more than one, are counted beside the amount instead of being assigned, and models without a price are named. Spark usage remains separate. This is not an AI-session heartbeat and never launches a model turn.
 
-Usage recording is independent of prediction. An API-lifetime recorder incrementally saves available native usage events, including missing-model and unknown-provider observations, with persistent file cursors. Pausing prediction or closing the page does not stop recording. Complete lines and cursors are committed together; partial tails and late records can be read later. Existing logs can be backfilled after restart, but deleted, never-recorded history and unobserved quota readings cannot be reconstructed. The recorder stores usage fields, not conversation text or credentials; retaining an event does not automatically attribute it to the current account. See the [account usage guide](src/aiteam/data/USAGE.account-usage.md).
+Usage recording is independent of these readings. An API-lifetime recorder incrementally saves available native usage events, including missing-model and unknown-provider observations, with persistent file cursors; sessions in use are read before older history. Pausing the readings or closing the page does not stop recording. Complete lines and cursors are committed together; partial tails and late records can be read later. Existing logs can be backfilled after restart, but deleted, never-recorded history and unobserved quota readings cannot be reconstructed. The recorder stores usage fields, not conversation text or credentials; retaining an event does not automatically attribute it to the current account. See the [account usage guide](src/aiteam/data/USAGE.account-usage.md).
+
+## Claude Code usage estimates
+
+Usage overview calculates the API equivalent of each Claude Code request from the model, actual speed, full input length and cache write durations. Requests through gateways use the same [public rates](src/aiteam/data/README.claude-pricing.md). Usage remains visible when a request ID or pricing detail is missing. A rate change leaves settled amounts for unchanged usage intact.
+
+Run `aiteam usage backfill` to preview how many requests can be priced and how many will still lack an amount. Review the preview before running `aiteam usage backfill --apply`. If a profile has moved, the command searches known Claude configuration folders on this machine for the original filename. A recovered file can supply a missing amount only when all four token counters and the request count match the recorded interval. Existing usage and registered paths stay intact.
+
+## Combine usage from several computers
+
+In **Usage overview** (`/usage/overview`), export the full history measured on each computer. Open the same page on the receiving computer and import the downloaded `.jsonl.gz` file. The **From other computers** list lets you rename the source, link unmatched projects to local projects, or remove an import. After an interruption, import the same file again.
+
+The commands work without a running service after the new version has initialized the database once.
+
+```sh
+aiteam usage export --output desk.jsonl.gz
+aiteam usage import desk.jsonl.gz --name Desk
+aiteam usage imports
+aiteam usage imports --remove Desk
+```
+
+The file includes computer and project names, host session IDs, model names, 15-minute usage and the original API-equivalent amounts. Keep it private. The export replaces local model paths with neutral labels. It reports how many requests were left out because their session IDs or source computers could not be verified. This can happen after leaving sync. Imported and synchronized usage stays out of the export. A session in a given quarter-hour counts only once. Local measurements and synchronized usage take precedence. Imports do not change plan capacity estimates.
+
+**Before downgrading**, keep the files and remove imported computers. Import them again after upgrading. Older writers cannot distinguish imported rows from local measurements.
 
 ## Used to Build This Project
 
@@ -276,7 +302,7 @@ The database holds project-scoped tasks, memory, reports, channels and observati
 ### Five-Layer Technical Architecture
 
 ```
-Layer 5: Web Dashboard    - React 19 + TypeScript + Shadcn UI (26 pages)
+Layer 5: Web Dashboard    - React 19 + TypeScript + Shadcn UI (27 pages)
 Layer 4: CLI + REST API   — Typer + FastAPI
 Layer 3: Team Orchestrator — LangGraph StateGraph (optional extra — CLI graph execution only)
 Layer 2: Memory Manager   — SQLite-backed store + pure-Python BM25 retrieval
@@ -287,7 +313,7 @@ Layer 1: Storage          — SQLite (WAL journaling) · PostgreSQL support on t
 
 Claude Code's plugin and Codex's adapter feed the same OS through separate installation and trust surfaces. The Codex adapter lives in `plugin/harness/codex/`; its observation entry and matching helper modules must be installed together. The following event map describes the Claude Code adapter only.
 
-### Hook System (12 scripts across 16 Lifecycle Events - Claude Code Adapter)
+### Hook System (11 scripts across 16 Lifecycle Events - Claude Code Adapter)
 
 ```
 SessionStart     → auto_install.py, session_bootstrap.py, send_event.py
@@ -306,11 +332,9 @@ TaskCreated      → send_event.py                 - Record a CC task creation (
 TeammateIdle     → send_event.py                 - CC's own teammate-idle signal, recorded alongside the OS liveness track (observation only, changes no status)
 UserPromptSubmit → context_tracker.py            - Track context usage
                  → channel_unread.py             - Unread channel badge
-                 → turn_end_guard.py             - Mark the user as present (user-prompt mode)
                  → agent_watermark.py user-prompt - Mark a delivered sub-agent report with its context size and reuse advice
 SessionEnd       → send_event.py                 - Record session end event
 Stop             → send_event.py                 - Record stop event
-                 → turn_end_guard.py             - Keep the turn going while work runs with no watcher armed
 PermissionDenied → permission_denied_recovery.py - Permission-denied self-recovery
 PreCompact       → pre_compact_save.py           - Note which context is being compacted (a triggered compaction can still be cancelled)
 PostCompact      → send_event.py                 - Confirm the compaction actually happened
@@ -322,6 +346,8 @@ WorktreeRemove   → send_event.py                 - An isolated worktree is gon
 
 ## Choose an Installation Path
 
+**Desktop candidate.** The app includes Python and the Dashboard and can share the local service with the browser, CLI and MCP. Check the release for all five verified installers before treating a build as a desktop release. See the [desktop installation guide](desktop/install.md).
+
 For Claude Code's AI-assisted installation, tell Claude Code:
 > "Read https://github.com/CronusL-1141/AI-company/blob/master/INSTALL.md and follow the instructions to install AI Team OS"
 
@@ -329,7 +355,7 @@ Claude Code can read the install guide and walk through its plugin setup. Codex 
 
 ---
 
-> **Important**: Install AI Team OS to your system Python, not inside a project virtual environment.
+> **For source, plugin and Codex adapter installations**, use your system Python.
 > If installed in a venv, AI Team OS will only work in that specific project.
 > Run `deactivate` first if a venv is currently active, then install.
 
@@ -379,8 +405,8 @@ cd AI-company
 # Step 2: Run the Claude Code installer (MCP + CC hooks + CC templates + API)
 python3 install.py
 
-# Step 3: Restart Claude Code — everything activates automatically
-# API server starts automatically when MCP loads. No manual startup needed.
+# Step 3: Restart Claude Code to load the hooks and MCP registration
+# MCP connects to the shared API or starts it on demand.
 # Verify: run /mcp in CC and check that ai-team-os tools are mounted
 ```
 
@@ -398,22 +424,40 @@ Codex uses the shared OS backend with its own adapter. The on-demand runtime is 
    python3 scripts/codex_adapter.py status
    ```
 
-   Replace `8000` with your chosen port. The installer backs up changed files, preserves unrelated settings and hooks, and rolls back failed writes. It respects `CODEX_HOME`. Opening a new Codex connection starts the API on demand; closing the terminal does not stop it. No login service or scheduled restart is installed.
+   Replace `8000` with your chosen port. The installer backs up changed files, preserves unrelated settings and hooks, and rolls back failed writes. It respects `CODEX_HOME`. A new Codex connection reuses the compatible API or starts it on demand. Closing the terminal leaves the API running. The adapter installs no login service or scheduled restart.
 3. Reload Codex and review its first-time Hook trust prompts in the CLI/TUI or Desktop Hook settings. MCP connectivity and Hook approval are separate checks.
-4. After updating the repository and dependencies, run `python3 scripts/codex_adapter.py update`, then `status`. Source updates do not replace code already loaded by a running API. Follow the reported restart requirement: coordinate use of the shared service, stop only the runtime-owned API, then reconnect Codex. Externally managed APIs must be restarted by their owner. Unknown source state is not proof that an update is active.
+4. After updating the repository and dependencies, run `python3 scripts/codex_adapter.py update`, then `status`. Open a new Codex session to load the updated hooks and MCP configuration. The Codex connection helper leaves running services in place. If the shared API still needs to load updated code, follow [Shared API and updates](#shared-api-and-updates).
 5. Verify a real MCP tool call and the installed Hook observation in the API and Dashboard. File copies and tool discovery alone do not prove the complete observation chain. Script-body changes normally preserve trust; changed registrations may require approval again.
+
+Ordinary `install`, `update` and `upgrade` commands check the selected home, verified open Codex windows and installations registered to this checkout. Use `--dry-run` to preview the targets. Use `--codex-home` to select one independent directory. An update lists new homes that still need installation.
+
+When several Codex homes share the local API, only the affected home gets a warning about an incompatible interface or a legacy launcher. If an older hook cannot report its home, use the installer or an explicit check to inspect the installation. Each account remembers which repair instructions it has shown.
+
+Orca manages its own account files. Update the default Codex installation, then open a new Codex window for that account in Orca to refresh hook registrations. Reselect the account or restart Orca for MCP configuration changes. A mention with an unknown or conflicting home stays unread and the send receipt reports why it was skipped. Shared daemon threads without a confirmed window remain unconfirmed.
+
+Run `channel_who` to see the project's observable Codex windows. `data.codex_windows.total` includes windows whose current thread is unknown. `unknown_threads` counts that subset. Each entry lists the session name, launch source and home when available. The [window guide](docs/codex-window-roster.md) covers optional tmux and VS Code support and their limits.
+
+Pass the `wake_lookup` fields from a send receipt to `channel_who` for an update. `queued` means the submission was accepted. `turn_started` means the matching input entered a turn. After ten minutes without a matching receipt, it becomes `overdue`. By default the roster includes present sessions and, when available, your own pending count. Pass `include_wakes=true` for the project backlog, `include_history=true` for historical identities or `include_unknown_windows=true` to inspect unresolved windows. Check the window and hook status before sending again.
 
 If you already use a stdio MCP connection and only want to update its Hook adapter, run `python3 scripts/codex_adapter.py update --hooks-only`. This preserves the MCP configuration byte for byte; switching transports requires a separate explicit migration.
 
-Claude Code settings, startup briefings, templates and execution controls remain separate. This release does not enable HTTP/2 or change an existing Dashboard port.
+Claude Code uses its own settings, startup briefings, templates and execution controls. Codex connects to HTTP MCP at the configured API address.
+
+### Shared API and updates
+
+Claude Code, Codex and the desktop app can share one API for the same SQLite database. The service records which installed code and Python interpreter provide it for each database. If a registered on-demand service stops, its next launch uses the same installation. Clients can connect when their API interfaces are compatible. A package version difference alone leaves the service in place. If the interfaces are incompatible, the error identifies which installation to update. An explicit `AITEAM_API_URL` selects an address for connections only.
+
+- **Source install.** From the checkout you installed, run `python3 install.py --update` (or `python3 scripts/update.py`). At the end of the update, the updater can replace an older running API from the same installation when it was started on demand and no sessions are working. It verifies the new running version at the original address. Busy sessions keep using the current process, and the output tells you which version is still running when it can verify it. After work finishes, open a new Claude Code session to retry an eligible upgrade, or run `aiteam service restart`. The service check leaves stopped, paused, separately managed and other installations' services alone. A legacy data directory move has its own checks, described below.
+- **Plugin install.** Refresh the marketplace and update the plugin as shown in Option A. The first Claude Code restart refreshes the Python package. Follow its prompt to restart again and load the updated hooks and MCP. The stdio MCP startup can apply an eligible same-installation service upgrade when idle.
+- **Desktop install.** The app defaults to starting the API at login when it first becomes the startup source for the selected database, and keeps any saved preference. Installing or updating the app can leave another installation as the startup source. Use the explicit desktop switch to change it. See [desktop installation and updates](desktop/install.md#common-operations).
+- **Older launchers.** If a notice identifies an installation from before the shared-service runtime, update it using the command shown or remove that installation if you no longer use it. An older copy under a separate Python interpreter can still launch a service using its old rules.
+- **macOS sync center.** If the updater reports a loaded center LaunchAgent using the old command, run `python3 scripts/install_center_launchd.py --apply` on the center to migrate it explicitly. The regular update leaves the LaunchAgent configuration alone.
+
+After a source update, restart Claude Code even when the API was already upgraded. A new session loads the installed hooks and MCP configuration. Use `aiteam service status` to check the address, running version, startup source and interface compatibility. If a local API stays unresponsive, run `aiteam service restart` from a terminal. Use `aiteam service start` to resume a paused on-demand service, or use the original manager for a stopped managed service.
 
 ### Verify Installation
 
-```bash
-# Use the actual running API port; 8000 is the usual default.
-curl http://127.0.0.1:8000/api/health
-# Expected: {"status": "ok"}
-```
+Use `aiteam service status` to find the running API address. Open its Dashboard or request `/api/health` at that address and check for `"status": "ok"`.
 
 To remove only this host integration, preview first and then apply:
 
@@ -477,7 +521,7 @@ The 19 groups (default groups marked *):
 | Group | Tools | Group | Tools | Group | Tools |
 |---|---|---|---|---|---|
 | task * | 9 | project | 6 | links | 3 |
-| team * | 2 | agent | 7 | channels | 6 |
+| team * | 2 | agent | 6 | channels | 8 |
 | memory * | 6 | meeting | 10 | task_analysis | 2 |
 | infra * | 8 | briefing | 4 | watchdog | 1 |
 | reports * | 3 | analytics | 4 | workflows | 3 |
@@ -536,7 +580,7 @@ The search box in the header finds tasks, memos, reports and workflow IDs locall
 ![Unified Search](docs/screenshots/unified-search-en.png)
 
 ### Pending - Notices
-One bilingual ledger holds what OS tells you at session start, on your next message or when a turn ends: waiting decisions, mentions addressed to the Claude or Codex Leader, and a Codex-only hook trust finding snoozed for a day. Blocks and branch switches that were shown on the spot stay below as a read-only record.
+One bilingual ledger holds what OS tells you at session start or on your next message: waiting decisions, mentions addressed to the Claude or Codex Leader, and a Codex-only hook trust finding snoozed for a day. Blocks and branch switches that were shown on the spot stay below as a read-only record.
 ![Pending Notices](docs/screenshots/pending-notices-en.png)
 
 ### Pending - Decisions
@@ -569,14 +613,12 @@ The tracked open-source repositories with stars, language and topic tags, each r
 
 ---
 
-## Waiting, Notifications and Continued Work
+## Notifications and Continued Work
 
 These are different operations, not one universal background scheduler:
 
+- **Wake on mention**: an idle session on this machine that a peer mentions on a channel starts a turn to read it. It is on by default and can be turned off per host in Settings.
 - **Prompt-time notification**: an installed unread hook can show a message when the host starts the next prompted turn.
-- **Explicit waiting**: either host can call `channel_wait` during an active turn. The call returns messages or a timeout and does not automatically acknowledge them.
-- **Claude Code session watcher**: the existing CC-specific watcher can drive a live Claude session when enabled with the appropriate reader identity and permissions.
-- **Codex after a turn ends**: this version does not provide mail-triggered automatic wakeup. Persistent inbox records remain available to a later turn.
 
 Keep authorization and execution separate from notification. A pending task or new message does not grant permission to start unrelated work.
 
@@ -613,17 +655,13 @@ Use `find_skill(level=2, category="integration")` to discover recipes, or see th
 
 No. Either can use the shared OS services. Connecting both adds cross-host handoffs; it does not require merging their configuration or credentials.
 
-### Does the OS run Codex after I finish a turn?
-
-No. `channel_wait` is an explicit pending call, and a prompt-time unread hint needs a new turn. This version does not add an idle-session Codex wake mechanism.
-
 ### Why are a model, duration or usage value unknown?
 
 The OS only displays evidence it can attribute. Missing native metadata stays unknown, tool duration needs trustworthy timing, and full Codex token/cost attribution is unfinished. Historical calls without reliable IDs are not marked complete by guesswork.
 
 ### Why can new files exist while the Dashboard still shows old behavior?
 
-The running API, built Dashboard, installed adapter files and host hook trust are separate layers. Update compatible pieces together and verify an actual event through the chain; reloading MCP alone does not replace them all.
+An update can refresh files while an older API process continues serving. Check the running version with `aiteam service status`, restart the host to load the installed hooks and MCP, then verify an actual event in the Dashboard. See [Shared API and updates](#shared-api-and-updates).
 
 ### Will a terminal session tell me about OS updates?
 
@@ -634,7 +672,7 @@ With the updated API and SessionStart hooks installed, Codex and Claude Code can
 ## MCP Tools
 
 <details>
-<summary>Expand to see the tool map (126 MCP tools across 20 modules)</summary>
+<summary>Expand to see the tool map (127 MCP tools across 20 modules)</summary>
 
 > The tables below are a curated selection — the full inventory lives in `src/aiteam/mcp/tools/` and is machine-counted by `scripts/check_readme_numbers.sh`.
 
@@ -701,38 +739,22 @@ See [the external execution guide](src/aiteam/data/USAGE.external-exec.md).
 
 | Tool | Description |
 |------|-------------|
-| `channel_send` | Send a message to a channel (team:/project:/global) with @mention support |
+| `channel_send` | Send to a channel and optionally mention current session names in the project |
 | `channel_read` | Read messages from a channel |
-| `channel_wait` | Replay a scoped inbox, then wait for a peer message over WebSocket; read-only, no automatic ACK |
-| `channel_mentions` | Get unread @mentions for an agent |
+| `channel_unread` | Count unread messages for the session across the project's channels |
+| `channel_read_ack` | Acknowledge messages through the last one actually read in a channel |
+| `channel_mentions` | Look up mention history for a specific name |
+| `channel_identity` | Rename the session, restore its system name, or add and drop task assignments |
+| `channel_who` | Find current session names, task owners and observable Codex windows |
+| `session_launch` | Start a visible Claude Code or Codex session in a registered project with a first message and its source |
 
-`channel_wait` keeps one MCP call pending: it subscribes before replaying the
-project/reader/sender-scoped inbox, then returns persisted message bodies on an
-event. It does not schedule model turns or start a daemon. A completed Desktop
-turn cannot be restarted by this tool. The default wait is 45 seconds (maximum
-7200, so an idle session can hold one call for up to two hours). `io_timeout_seconds` independently budgets connection, subscription ACK,
-and each HTTP read (default 10 seconds, maximum 60). Set the client request
-timeout above `timeout_seconds + 4 * io_timeout_seconds + 5`.
-A client must send MCP cancellation or close the session to cancel
-the server-side wait; a local timeout or coroutine cancellation does not notify
-a server that the client has stopped waiting.
-Disconnects return an error with a validated `resume_cursor`, not an empty inbox.
-Use `since` for the initial
-history boundary, then resume with the last processed `next_cursor`. This scoped
-cursor follows SQLite insertion order, so late commits are not skipped because
-of an older creation timestamp. A deleted or reused cursor anchor returns an
-explicit error rather than silently skipping messages. Waiting never acknowledges
-messages automatically; the legacy badge timestamp ACK is separate from this
-delivery cursor. Retrying an unprocessed page can repeat messages; deduplicate by ID.
+Use `channel_who` for the recipient's current `name` or pass `task_id` to find owners. To leave a note on the task itself, use `task_memo_add`. To send a mention, the project must resolve from your working directory or be supplied as `project_id`. A bad mention rejects the entire message and returns guidance in `rejected`. If a known recipient is away, the message is stored and the receipt lists them under `unheld`. Use your current name as `sender` so the recipient can reply. The API fills it in when it can identify a Claude Code caller in the same project.
 
-Successful calls include `delivery_source`: `replay` for the initial inbox read,
-`event` for a read triggered by a candidate WebSocket event, or `timeout_read` for
-the final read after the wait expires. The final read can still return messages;
-an empty final read returns `status=timeout`. This field identifies the executed
-branch, not whether every returned message had a corresponding push frame.
-Error responses do not claim a delivery source.
+Follow the unread hint to read messages, then acknowledge once per channel through the last message you actually read there. Codex uses the current name from the hint as `reader`. The inbox retains unread mail from a session's previous names and legacy mentions to host or task names. When another session claims a released name, the unread mail for that name transfers with it.
 
-
+The agent launch switch in Settings defaults to on. Turning it off leaves the CLI and Dashboard available.
+Launches require a standalone API listening on loopback. The host may ask you to trust the folder in the window first.
+Mentions and messages never open windows. Launch history keeps the full first message.
 
 ### Debate System
 
@@ -868,7 +890,7 @@ The single largest tool family — the full research funnel from scan to integra
 
 | Tool | Description |
 |------|-------------|
-| `os_health_check` | Health check with on-demand reconciliation of the verified local API PID |
+| `os_health_check` | Check whether MCP can access the API and verify the local API process identity |
 | `os_restart_api` | Restart safely; `dry_run=true` previews imports and `source_root` selects the checkout |
 | `os_config_change` | Change the user's installation only after a previewed consent: preview with sha256 per file and a 10-minute token, then apply with the user's words; backs up first and records a decision event |
 | `event_list` | View the system event stream |
@@ -876,13 +898,10 @@ The single largest tool family — the full research funnel from scan to integra
 | `find_skill` | 3-layer progressive skill discovery (quick recommend / category browse / full detail) |
 
 Development restarts can first use `os_restart_api(source_root="/absolute/repo", dry_run=true)`
-to verify imports without stopping the service. An actual restart preserves the database target
-when changing the working directory. Health checks reconcile only the managed port and a verified
-process identity; they do not adopt arbitrary listeners. This is on-demand repair, not a daemon.
-`psutil` is an explicit runtime dependency. If it is unavailable on POSIX, read-only process
-checks can still recognize an existing API and a confirmed-dead lock owner; uncertain identities
-do not authorize killing a process or launching a duplicate service. Health checks use the
-current port file or explicit API URL, including non-default ports.
+to verify imports without stopping the service. A restart keeps the database and registered address.
+If the API is unresponsive or the MCP connection is unavailable, use `aiteam service restart`
+from a terminal. A restart checks local service ownership and whether sessions are working.
+`aiteam service status` reports the running API address, version, and startup source.
 
 Event delivery isolates slow WebSocket clients with bounded concurrent sends. Dashboard events
 coalesce query refreshes over 200 ms, preserving in-flight requests until a 30-second refresh
@@ -944,8 +963,8 @@ Claude Code can install the shipped templates as native agent definitions, inclu
 - [x] 8 structured meeting templates with keyword auto-select
 - [x] Agent template library with recommendation engine, reorganized in 2026-11 into 8 agent templates by kind of work, with project slots
 - [x] 4-layer defense rule system (37 rules) + behavioral enforcement
-- [x] Dashboard Command Center (React 19) - 26 pages including the `/workflows` swimlane, Workflow detail, the Ecosystem suite, `/usage` token attribution, `/usage/accounts` plan capacity, and Settings with model governance
-- [x] 126 MCP tools across 20 modules
+- [x] Dashboard Command Center (React 19) - 27 pages including the `/workflows` swimlane, Workflow detail, the Ecosystem suite, `/usage` token attribution, `/usage/overview` usage over time and what it comes to at API prices, `/usage/accounts` plan capacity, and Settings with model governance
+- [x] 127 MCP tools across 20 modules
 - [x] CC Workflow observability layer (auto-tracking + /workflows dashboard + workflow_list / workflow_get / workflow_reconcile)
 - [x] Knowledge layer — zero-LLM reference graph + unified 3-arm RRF search (v1.8.0)
 - [x] Claude Code model governance - transcript-based discovery and startup defaults (v1.8.1)
@@ -997,10 +1016,10 @@ Claude Code can install the shipped templates as native agent definitions, inclu
 ```
 ai-team-os/
 ├── src/aiteam/
-│   ├── api/           - FastAPI REST endpoints (275 routes)
+│   ├── api/           - FastAPI REST endpoints (288 routes)
 │   ├── mcp/
 │   │   ├── server.py  — MCP server entry point
-│   │   └── tools/     - 20 tool modules (126 MCP tools)
+│   │   └── tools/     - 20 tool modules (127 MCP tools)
 │   │       ├── agent.py, analytics.py, assets.py, briefing.py, channels.py,
 │   │       ├── ecosystem.py, external_exec.py, feedback.py, infra.py, links.py,
 │   │       ├── meeting.py, memory.py, notices.py, project.py, reports.py,
@@ -1019,7 +1038,7 @@ ai-team-os/
 │   ├── agent-templates/ - Template sources with project slots (aiteam agents compose)
 │   ├── harness/codex/ - Independent Codex adapter, hook manifest and helpers
 │   └── .claude-plugin/ - Claude Code plugin manifest
-├── dashboard/         - React 19 frontend (26 pages)
+├── dashboard/         - React 19 frontend (27 pages)
 ├── scripts/           — preflight + machine-checked invariants (incl. README number check)
 ├── docs/              — Design documents + ecosystem recipes
 ├── tests/             - Unit, integration and end-to-end checks

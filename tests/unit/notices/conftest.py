@@ -38,9 +38,9 @@ def isolated_home(tmp_path, monkeypatch):
     # whatever they are about: run them with the core tool profile, where it is not said.
     # tests/unit/notices/test_feedback_intro.py sets the profile per case.
     monkeypatch.setenv("AITEAM_TOOLSETS", "default")
-    from aiteam.api.routes import settings
+    from aiteam.api import settings_file
 
-    monkeypatch.setattr(settings, "_config_path", lambda: tmp_path / "wake_config.json")
+    monkeypatch.setattr(settings_file, "config_path", lambda: tmp_path / "wake_config.json")
     # The shared release checker caches under the real home (path fixed at
     # import) and talks to GitHub: replace it with an offline one.
     import httpx
@@ -90,12 +90,13 @@ async def api_client(db_url: str):
     """
     import httpx
 
-    from aiteam.api import deps
+    from aiteam.api import cc_config_scope, deps
     from aiteam.api.app import create_app
     from aiteam.api.event_bus import EventBus
 
     repository = StorageRepository(db_url=db_url)
     await repository.init_db()
+    cc_config_scope.forget_all()
     deps._repository = repository
     deps._event_bus = EventBus(repo=repository)
     app = create_app()
@@ -106,12 +107,20 @@ async def api_client(db_url: str):
 
     app.router.lifespan_context = no_lifespan
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             yield client, repository
     finally:
+        cc_config_scope.forget_all()
         deps._repository = None
         deps._event_bus = None
         await close_db()
+
+
+async def observe_codex_home(repository, session, home):
+    """A Codex root hook has reported its home and the API stored the Leader row."""
+    team = await repository.create_team(f"team-{session}", "coordinate")
+    leader = await repository.create_agent(team.id, "Leader", "leader", session_id=session, harness="codex")
+    await repository.update_agent(leader.id, codex_home_dir=str(home))
 
 
 class StubDetector:

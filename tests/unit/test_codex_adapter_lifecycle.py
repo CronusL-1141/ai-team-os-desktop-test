@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import runpy
+import shutil
 import sys
 from pathlib import Path
 
@@ -115,6 +117,25 @@ def test_update_keeps_existing_observer_slot_and_does_not_reorder_foreign_group(
     assert pre[0]["matcher"] == "Bash"
     assert "ai-team-os-observer" in json.dumps(pre[1])
     assert len(pre) == 2
+
+
+def test_source_registration_with_custom_interpreter_survives_update_and_passes_strict_check(tmp_path):
+    module = _module()
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    interpreter = tmp_path / "project runtime"
+    shutil.copy2(sys.executable, interpreter)
+    manifest = codex_home / "hooks.json"
+    manifest.write_text(json.dumps(_foreign_hooks()), encoding="utf-8")
+
+    assert module.install(ROOT, codex_home, interpreter, dry_run=False, hooks_only=True) == 0
+    installed = manifest.read_bytes()
+    assert module.install(ROOT, codex_home, interpreter, dry_run=False, hooks_only=True) == 0
+    assert manifest.read_bytes() == installed
+    checker = runpy.run_path(str(ROOT / "scripts/check_codex_installed_hooks.py"))
+    assert checker["main"](["--codex-home", str(codex_home), "--strict"]) == 0
+    assert module.uninstall(ROOT, codex_home, interpreter, dry_run=False) == 0
+    assert json.loads(manifest.read_bytes()) == _foreign_hooks()
 
 
 def test_mixed_group_custom_arguments_and_foreign_indices_are_unchanged(tmp_path):
@@ -250,10 +271,19 @@ def test_status_reports_stale_helper_without_showing_credentials(tmp_path, monke
 def test_start_preflight_failure_redacts_child_diagnostics(tmp_path, monkeypatch, capsys):
     import socket
     from types import SimpleNamespace
+
     module = _module()
-    monkeypatch.setattr(module, "_ready", lambda url: (False, "offline"))
-    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
-        returncode=1, stderr="credential-secret-do-not-show", stdout=""))
+    monkeypatch.delenv("AITEAM_API_URL", raising=False)
+    (Path.home() / ".aiteam").mkdir()
+    monkeypatch.setenv("AITEAM_DB_PATH", str(tmp_path / "isolated.db"))
+    run = module.subprocess.run
+
+    def fail_mcp_probe(command, **kwargs):
+        if len(command) == 3 and command[1] == "-c" and "mcp.http_app" in command[2]:
+            return SimpleNamespace(returncode=1, stderr="credential-secret-do-not-show", stdout="")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", fail_mcp_probe)
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
@@ -367,7 +397,7 @@ def test_legacy_unknown_file_is_not_accepted_by_release_hash_manifest(tmp_path):
 
 
 @pytest.mark.parametrize(("restart_required", "expected", "message"),
-                         [(True, 1, "需要显式 stop"), (None, 0, "源码版本未知")],
+                         [(True, 1, "aiteam service restart"), (None, 0, "源码版本未知")],
                          ids=["old-running-code", "untracked-runtime"])
 def test_connection_status_distinguishes_stale_and_unknown_runtime(
     tmp_path, monkeypatch, capsys, restart_required, expected, message,

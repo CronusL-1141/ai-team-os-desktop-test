@@ -44,6 +44,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from aiteam.api.session_launch import settings as launch_settings
+from aiteam.api.wake_push import switches
+from aiteam.storage.connection import close_db
+from aiteam.storage.repository import StorageRepository
+
 ROOT = Path(__file__).resolve().parents[2]
 HOOKS = ROOT / "plugin" / "hooks"
 RELEASE_API = "https://api.github.com/repos/CronusL-1141/AI-company/releases/latest"
@@ -56,11 +61,18 @@ BRIEF = "协议：有可交接进展用 task_memo_add 回写任务"
 class LiveAPI:
     """One isolated API process that can be stopped and started on the same database."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, launch_intro: bool = False) -> None:
         self.tmp_path = tmp_path
         self.home = tmp_path / "home"
         (self.home / ".claude").mkdir(parents=True)
         (self.home / ".aiteam").mkdir()  # an installed machine: the API never starts without it
+        # The budget scenarios need the same candidates on every platform.
+        # E37 depends on installed hosts and E39 on macOS. Exercise E39 separately
+        # with the default setting, leaving the other scenarios' counts exact.
+        switched_off = dict.fromkeys(switches.KEYS.values(), False)
+        if not launch_intro:
+            switched_off[launch_settings.KEY] = False
+        (self.home / ".aiteam" / "wake_config.json").write_text(json.dumps(switched_off))
         cache = tmp_path / "cache" / "ai-team-os"
         cache.mkdir(parents=True)
         now = time.time()
@@ -164,8 +176,8 @@ class LiveAPI:
 
 
 @pytest.fixture()
-def live(tmp_path):
-    api = LiveAPI(tmp_path)
+def live(tmp_path, request):
+    api = LiveAPI(tmp_path, launch_intro=getattr(request, "param", None) == "launch_intro")
     api.start()
     try:
         yield api
@@ -198,6 +210,25 @@ def _one_key(notices: dict[str, dict], catalog_id: str) -> str:
     keys = [key for key, row in notices.items() if row["catalog_id"] == catalog_id]
     assert len(keys) == 1, (catalog_id, sorted(notices))
     return keys[0]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The agent launch introduction targets macOS")
+@pytest.mark.parametrize("live", ["launch_intro"], indirect=True)
+def test_launch_intro_is_shown_once_across_a_live_api_restart(live):
+    project = _project(live)
+    registration = live.client.post("/api/projects", json={"name": "registered", "root_path": str(project)})
+    assert registration.status_code == 201, registration.text
+    first = live.start_hook("launch-intro-first", "startup", project)
+    assert any("Orca 或终端" in line for line in _lines(first)), first
+    live.prompt_hook("launch-intro-first", project)
+    key = _one_key(live.notices(), "session_launch_intro")
+    (receipt,) = live.deliveries(key, "launch-intro-first")
+    assert receipt["confirmed_at"]
+
+    live.restart()
+    second = live.start_hook("launch-intro-next", "startup", project)
+    assert not any("Orca 或终端" in line for line in _lines(second))
+    assert not live.deliveries(key, "launch-intro-next")
 
 
 def test_start_block_and_prompt_round_trip_through_the_ledger(live):
@@ -641,16 +672,18 @@ def test_cold_start_race_the_first_prompt_brings_the_briefing_and_direction_memo
     assert BRIEF not in _context(second), "delivered once"
 
 
-def test_prompt_exit_passes_its_reader_and_shows_a_mention(live):
+async def test_prompt_exit_passes_its_reader_and_shows_a_legacy_mention(live):
     project = _project(live)
     session = "live-mention"
     created = live.client.post("/api/projects", json={"name": "notice-e2e", "root_path": str(project)})
     assert created.status_code == 201, created.text
     project_id = created.json()["data"]["id"]
-    sent = live.client.post(f"/api/channels/project:{project_id}/messages", json={
-        "sender": "reviewer", "content": "please look", "mentions": ["leader-cc"], "project_id": project_id,
-    })
-    assert sent.status_code == 201, sent.text
+    repo = StorageRepository(db_url=f"sqlite+aiosqlite:///{live.env['AITEAM_DB_PATH']}")
+    try:
+        await repo.create_channel_message(channel=f"project:{project_id}", sender="reviewer",
+                                          content="please look", mentions=["leader-cc"], project_id=project_id)
+    finally:
+        await close_db()
 
     prompt = live.prompt_hook(session, project)
     channel = f"project:{project_id}"
@@ -659,7 +692,7 @@ def test_prompt_exit_passes_its_reader_and_shows_a_mention(live):
     context = _context(prompt)
     assert "channel_read_ack(" in context and 'reader="leader-cc"' in context
     key = _one_key(live.notices(), "channel_mention")
-    assert key.startswith(f"channel_mention:leader-cc:{project_id}:")
+    assert key.startswith(f"channel_mention_legacy:leader-cc:{project_id}:")
     (row,) = live.deliveries(key, session)
     assert row["event"] == "UserPromptSubmit"
 
@@ -819,15 +852,22 @@ def _asked(live: LiveAPI, folder: Path) -> str:
     return _one_key(live.notices(), "unregistered_dir")
 
 
+def _waiting_keys(live: LiveAPI) -> set[str]:
+    """What the Dashboard's pending page lists (the summary counts the same rows)."""
+    return {row["key"] for row in live.client.get("/api/notices", params={"status": "waiting"}).json()["items"]}
+
+
 def test_skip_through_the_tool_closes_the_folder_notice(live, monkeypatch):
     folder = live.tmp_path / "scratch-folder"
     folder.mkdir()
     key = _asked(live, folder)
-    assert live.client.get("/api/notices/summary").json()["notices"] == 1
+    # Asked and answered in the session: open in the ledger, never on the Dashboard (12-09 ruling).
+    assert live.notices()[key]["status"] == "active"
+    assert key not in _waiting_keys(live)
+    assert live.client.get("/api/notices/summary").json()["notices"] == 0
     assert _dismiss_tool(live, monkeypatch)(cwd=str(folder))["notice"] == "dismissed"
     live.restart()
     assert live.notices()[key]["status"] == "dismissed"
-    assert live.client.get("/api/notices/summary").json()["notices"] == 0
 
 
 def test_skip_while_the_api_is_down_arrives_with_the_next_prompt(live, monkeypatch):
@@ -839,7 +879,6 @@ def test_skip_while_the_api_is_down_arrives_with_the_next_prompt(live, monkeypat
     live.start()
     live.prompt_hook("live-skip", folder)
     assert live.notices()[key]["status"] == "dismissed"
-    assert live.client.get("/api/notices/summary").json()["notices"] == 0
 
 
 def test_registering_the_folder_closes_the_notice(live):

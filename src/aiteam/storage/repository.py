@@ -38,6 +38,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import String as SAString
 from sqlalchemy import update as sa_update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 
@@ -62,14 +63,17 @@ from aiteam.services.usage_coverage import (
     classify_unattributed,
     is_in_flight,
 )
+from aiteam.storage import channel_inbox
 from aiteam.storage.cascade import delete_project_session_rows, project_team_ids
-from aiteam.storage.connection import begin_write, get_session
+from aiteam.storage.channel_inbox import channel_cursor_covers_mention
+from aiteam.storage.connection import begin_write, get_engine, get_session
 from aiteam.storage.connection import init_db as _init_db
 from aiteam.storage.models import (
     AgentActivityModel,
     AgentModel,
     ChannelMessageModel,
     ChannelReadCursorModel,
+    ChannelWakeDeliveryModel,
     CrossMessageModel,
     EcosystemDataSourceModel,
     EcosystemDeepReviewModel,
@@ -116,6 +120,7 @@ from aiteam.types import (
     AGENT_TASK_LINK_TO_KIND,
     AGENT_TASK_LINK_TYPE,
     STAGE_TO_STATUS,
+    WAKE_MESSAGE_TABLE,
     Agent,
     AgentActivity,
     AgentStatus,
@@ -161,10 +166,10 @@ from aiteam.types import (
     OrchestrationMode,
     Phase,
     PhaseStatus,
+    PricingClaudeBucket,
     Project,
     Report,
     ScanProfile,
-    ScheduledTask,
     Task,
     TaskActivityRecord,
     TaskHorizon,
@@ -179,11 +184,15 @@ from aiteam.types import (
     UsageBucket,
     UsageCoverageReport,
     UsageCoverageRow,
-    WakeSession,
+    WakeChannelMessage,
+    WakeSource,
+    WakeStage,
     WorkflowAgent,
     WorkflowRun,
     derive_status_from_stage,
+    mention_target,
 )
+from aiteam.usage_tally import BucketKey
 
 # Workflow run 状态单调推进的秩序（upsert 时不许降级，见 upsert_workflow_run）。
 # killed/failed 与 completed 同为终态同秩：真实数据约 10% 的 run 以 killed/failed
@@ -330,9 +339,7 @@ def _holds_unharvested_transcript(agent: Any) -> bool:
 # Payload keys that carry an identity worth guarding.
 _IDENTITY_KEYS: tuple[str, ...] = ("session_id", "task_id", "agent_id", "team_id")
 
-# 未读扫描的取回上限。SQL 侧只能做超集粗筛（mentions 是 JSON 列），精确判定在 Python
-# 侧，所以要给取回量一个天花板。命中上限时如实回报 truncated，不静默截断——"没提示"
-# 与"提示少算了"在用户那里长得一模一样，只有如实上报才分得开。
+# 点名列表与未读摘要最多返回的消息条数。
 _MENTION_SCAN_CAP: int = 2000
 
 
@@ -372,7 +379,7 @@ def _mention_candidates(name: str) -> frozenset[str]:
     两种形态野外都存在：types.ChannelMessage 的注释历来写 "@name"，而真实调用方
     （CC↔Codex 专线）写的是裸名。只认一种必然漏，所以两种都认。
     """
-    stripped = name.lstrip("@")
+    stripped = mention_target(name)
     return frozenset({stripped, f"@{stripped}"})
 
 
@@ -468,12 +475,6 @@ def _budget_guard(delivery: NoticeDelivery, *, at_exit: int, in_all: int):
 
     at_this_exit = given(or_(counted.event == exit_name, counted.event.startswith(f"{exit_name}:", autoescape=True)))
     return and_(at_this_exit < at_exit, given() < in_all)
-
-
-def _first_line(content: str, limit: int = 80) -> str:
-    """取正文首行做摘要：够勾起去读的欲望，又不至于让人读完就不去读原文。"""
-    line = (content or "").strip().splitlines()[0] if (content or "").strip() else ""
-    return line[:limit]
 
 
 def _reserved_identity(data: dict, entity_id: str | None) -> str | None:
@@ -1766,8 +1767,8 @@ class StorageRepository:
         # 取证：agent.updated 共 112,349 行 = events 全表 237,126 行的 47.4%，其中
         # changes 恰好只有 last_active_at 的占 94,029 行——单这一类就是全表的
         # 39.7%（近 7 天 45,717 / 118,867 = 38.5%）。
-        # 消费面已逐个查过，**零检测消费者**：StateReaper / wake_actionable /
-        # wake_manager / watchdog 一个都不读 events 表；state_snapshot 全仓只写不读；
+        # 消费面已逐个查过，**零检测消费者**：StateReaper / 当时的唤醒判据 /
+        # watchdog 一个都不读 events 表；state_snapshot 全仓只写不读；
         # 这条路径走的是 repository.create_event（只落库），不经 EventBus，所以也
         # 从没参与过 WS 实时刷新——UI 的刷新一直由 cc.tool_use / cc.tool_complete
         # 驱动，与本改动无关。真实消费者只有 /api/events 列表与 team_briefing 的
@@ -1986,32 +1987,6 @@ class StorageRepository:
             TeamModel.config["kind"].as_string() == "session",
             TeamModel.config["owner_session_id"].as_string() == agent.session_id,
         )
-
-    async def startup_reconcile_codex_owner(
-        self, agent: Agent, team: Team, *, status: str, now: datetime,
-    ) -> Agent | None:
-        """Automatic startup transition, never overwrite a later manual/identity write."""
-        if (team.status != "active" or not codex_owned_container(team, agent)
-                or status not in {"waiting", "offline"}
-                or (status == "waiting" and agent.status != "busy")
-                or (status == "offline" and agent.status != "waiting")):
-            return None
-        config = (with_auto_offline(agent.config, "startup_reconciliation", now)
-                  if status == "offline" else without_auto_offline(agent.config))
-        async with get_session(self._db_url) as session:
-            row = (await session.execute(sa_update(AgentModel).where(
-                *self._agent_liveness_snapshot(agent), *self._exact_codex_owner_predicates(),
-                select(TeamModel.id).where(*self._team_liveness_snapshot(team)).exists(),
-            ).values(status=status, current_task=None, config=config).returning(AgentModel))).scalar_one_or_none()
-            if row is None:
-                return None
-            updated = row.to_pydantic()
-        await self.create_event(
-            "agent.updated", "repository", {"agent_id": agent.id, "changes": ["status", "current_task", "config"],
-                "reason": "startup_reconciliation"}, entity_id=agent.id, entity_type="agent",
-            state_snapshot={"status": status, "name": agent.name},
-        )
-        return updated
 
     async def revive_codex_busy_owner(self, team: Team, agent: Agent, *, now: datetime) -> bool:
         """Only exact busy owner corrects contradiction; old snapshots lose to explicit close."""
@@ -2259,14 +2234,30 @@ class StorageRepository:
             return {r.cc_task_id: r.to_pydantic() for r in rows if r.cc_task_id}
 
     async def find_task_prefix_candidates(self, prefix: str) -> list[dict[str, str]]:
-        """Bounded, project-only ID/title lookup; never hydrate tasks or memo history."""
-        stmt = _id_prefix_candidates(TaskModel, prefix, TaskModel.title)
+        """Return ID/title candidates for a task prefix, or one exact match for a full UUID."""
+        if is_full_uuid(prefix):
+            stmt = select(TaskModel.id, TaskModel.title).where(TaskModel.id == prefix.lower())
+        else:
+            stmt = _id_prefix_candidates(TaskModel, prefix, TaskModel.title)
         if not self._project_scope:
             raise ValueError("任务短 ID 需要明确的项目上下文")
         async with get_session(self._db_url) as session:
             stmt = stmt.where(TaskModel.project_id == self._project_scope)
             rows = (await session.execute(stmt)).all()
             return [{"id": row.id, "title": row.title} for row in rows]
+
+    async def active_task_titles(self, project_id: str, task_ids: Collection[str]) -> dict[str, str]:
+        """Read only the titles of assigned tasks still visible in this project."""
+        if not task_ids:
+            return {}
+        # Legacy cancelled rows may exist even though TaskStatus has no corresponding member.
+        stmt = select(TaskModel.id, TaskModel.title).where(
+            TaskModel.project_id == project_id,
+            TaskModel.id.in_(task_ids),
+            TaskModel.status.not_in((TaskStatus.COMPLETED.value, "cancelled")),
+        )
+        async with get_session(self._db_url) as session:
+            return {row.id: row.title for row in (await session.execute(stmt)).all()}
 
     async def get_task(self, task_id: str, *, include_memos: bool = True) -> Task | None:
         """Get a task by ID.
@@ -2287,11 +2278,14 @@ class StorageRepository:
                 task.config = {key: value for key, value in task.config.items() if key != "memo"}
             return task
 
+    def _team_tasks_stmt(self, team_id: str):
+        stmt = select(TaskModel).where(TaskModel.team_id == team_id)
+        return self._apply_project_filter(stmt, TaskModel)
+
     async def list_tasks(self, team_id: str, status: TaskStatus | None = None) -> list[Task]:
         """List team tasks, optionally filtered by status."""
         async with get_session(self._db_url) as session:
-            stmt = select(TaskModel).where(TaskModel.team_id == team_id)
-            stmt = self._apply_project_filter(stmt, TaskModel)
+            stmt = self._team_tasks_stmt(team_id)
             if status is not None:
                 stmt = stmt.where(TaskModel.status == status.value)
             stmt = stmt.order_by(TaskModel.created_at.desc())
@@ -2300,6 +2294,30 @@ class StorageRepository:
             tasks = [r.to_pydantic() for r in rows]
             await self._hydrate_task_memos(session, tasks)
             return tasks
+
+    async def summarize_team_tasks(self, team_id: str) -> tuple[list[Task], int, int]:
+        """Return active tasks (newest first), completed count, and total count."""
+        team_tasks = self._team_tasks_stmt(team_id)
+        counts = team_tasks.with_only_columns(
+            func.count().label("total_tasks"),
+            func.count(case((TaskModel.status == TaskStatus.COMPLETED.value, 1))).label("completed_tasks"),
+        ).subquery()
+        active = aliased(TaskModel, team_tasks.where(
+            TaskModel.status.in_((TaskStatus.PENDING.value, TaskStatus.RUNNING.value)),
+        ).subquery())
+        # The counts and active rows share a snapshot. The outer join keeps the
+        # counts when the team has no pending or running tasks.
+        stmt = (
+            select(active, counts.c.completed_tasks, counts.c.total_tasks)
+            .select_from(counts)
+            .outerjoin(active, true())
+            .order_by(active.created_at.desc())
+        )
+        async with get_session(self._db_url) as session:
+            rows = (await session.execute(stmt)).all()
+            tasks = [task.to_pydantic() for task, _, _ in rows if task is not None]
+            await self._hydrate_task_memos(session, tasks)
+            return tasks, rows[0].completed_tasks, rows[0].total_tasks
 
     @staticmethod
     def _waiting_user_task_condition():
@@ -3224,13 +3242,13 @@ class StorageRepository:
     ) -> int:
         """统计项目内 since 之后创建的有效 task memo 数。
 
-        现役调用方是唤醒判据（wake_actionable._memo_count：自上次唤醒以来有无新进展）。
-        曾用于 memo 写入路径的整理软提示，该提示 2026-09-08 已移除，理由见
-        api/routes/task_memo.py 顶部注释——别照旧用途把它接回写入路径。
+        现在没有生产调用方，记忆整理的测试在用。它曾服务两处，都已移除：memo 写入路径
+        的整理软提示（2026-09-08，理由见 api/routes/task_memo.py 顶部注释——别照旧用途
+        把它接回写入路径），以及 watcher 的唤醒判据（v1.19.0 随 watcher 删除，点名唤醒
+        取代了它，见 docs/wake-layer-relocation-design.md §9.1）。
 
-        exclude_authors 用于把"唤醒者自己写的 memo"排除在信号之外：这个计数的语义是
-        子 agent 报进展，而写字的人不该被自己写的字叫醒。判据侧怎么定"自己"见
-        wake_actionable._SELF_AUTHOR_ALIASES。
+        exclude_authors 把这些作者写的 memo 排除在计数之外（唤醒判据曾用它排除唤醒者
+        自己写的 memo）。
 
         since 为 None 时统计全部有效条目。
         """
@@ -3954,6 +3972,7 @@ class StorageRepository:
     async def update_remeasured_usage(
         self, agent_id: str, *, measured_at: datetime | None, values: dict[str, object],
         buckets: list[UsageBucket] | None = None,
+        pricing: Mapping[BucketKey, PricingClaudeBucket] | None = None,
     ) -> bool:
         """Write a re-measured sub-agent's usage only over the state it was picked in.
 
@@ -3988,7 +4007,7 @@ class StorageRepository:
                     async with session.begin_nested():
                         await write_source_buckets(
                             session, source_id=agent_id, harness=HarnessId.CLAUDE_CODE,
-                            project_id=updated.project_id, buckets=buckets,
+                            project_id=updated.project_id, buckets=buckets, pricing=pricing,
                         )
                 except Exception:  # noqa: BLE001 - the ledger must not cost the row its usage
                     logger.warning("usage buckets not written (agent=%s)", agent_id[:8], exc_info=True)
@@ -4031,6 +4050,9 @@ class StorageRepository:
         """Find an Agent by CC internal agent_id."""
         async with get_session(self._db_url) as session:
             stmt = select(AgentModel).where(AgentModel.cc_tool_use_id == cc_agent_id).limit(1)
+            if cc_agent_id:
+                # SQLite needs the partial index predicate to avoid scanning every agent.
+                stmt = stmt.where(AgentModel.cc_tool_use_id != "")
             result = await session.execute(stmt)
             row = result.scalar_one_or_none()
             return row.to_pydantic() if row else None
@@ -4318,38 +4340,54 @@ class StorageRepository:
         if not agent_id or not session_id or not tool_call_id or not tool_name:
             raise ValueError("A Codex tool activity requires explicit call identity")
         activity_id = row_ids.codex_tool_activity_id(agent_id, session_id, tool_call_id)
-        now = utc_now()
+        values = dict(
+            id=activity_id, agent_id=agent_id, session_id=session_id, tool_name=tool_name,
+            input_summary=input_summary[:500], output_summary=output_summary[:500] if completed else "",
+            timestamp=utc_now(), status="completed" if completed else "running",
+            duration_ms=None, error=None, turn_id=turn_id,
+        )
+        # A completion only closes a matching running span. Delivery delay
+        # makes its duration unknown even when both events were recorded.
+        can_finish = and_(AgentActivityModel.status == "running", AgentActivityModel.tool_name == tool_name)
+        finish = {key: values[key] for key in ("status", "output_summary", "duration_ms")}
+        sqlite = get_engine(self._db_url).dialect.name == "sqlite"
         conflict: IntegrityError | None = None
-        try:
-            # A separate transaction rolls back a duplicate on every supported
-            # dialect, including PostgreSQL, before the authoritative reread.
+        if sqlite:
+            statement = sqlite_insert(AgentActivityModel).values(**values)
+            if completed:
+                statement = statement.on_conflict_do_update(
+                    index_elements=[AgentActivityModel.id], set_=finish, where=can_finish,
+                )
+            else:
+                statement = statement.on_conflict_do_nothing(index_elements=[AgentActivityModel.id])
             async with get_session(self._db_url) as session:
-                session.add(AgentActivityModel(
-                    id=activity_id, agent_id=agent_id, session_id=session_id,
-                    tool_name=tool_name, input_summary=input_summary[:500],
-                    output_summary=output_summary[:500] if completed else "",
-                    timestamp=now, status="completed" if completed else "running",
-                    duration_ms=None, error=None, turn_id=turn_id,
-                ))
-        except IntegrityError as exc:
-            conflict = exc
+                result = await session.execute(
+                    statement.returning(AgentActivityModel).execution_options(populate_existing=True)
+                )
+                if (saved := result.scalar_one_or_none()) is not None:
+                    return saved.to_pydantic()
+        else:
+            # Dialects without this upsert keep the original transaction boundary.
+            try:
+                async with get_session(self._db_url) as session:
+                    session.add(AgentActivityModel(**values))
+            except IntegrityError as exc:
+                conflict = exc
+
+        # Read duplicate or conflicting identities after releasing the writer.
         async with get_session(self._db_url) as session:
-            row = await session.get(AgentActivityModel, activity_id)
+            row = await session.get(AgentActivityModel, activity_id, populate_existing=True)
             if row is None:
                 if conflict is not None:
                     raise conflict
                 raise RuntimeError("Persisted Codex activity was not found")
             if row.tool_name != tool_name:
                 raise ValueError("Codex call identity cannot change tool name")
-            if completed and row.status == "running":
+            if not sqlite and completed and row.status == "running":
                 await session.execute(
                     sa_update(AgentActivityModel)
-                    .where(AgentActivityModel.id == activity_id,
-                           AgentActivityModel.status == "running")
-                    # Receipt time includes delivery delay, not just tool work.
-                    # No verified host start/end pair is persisted in this row.
-                    .values(status="completed", output_summary=output_summary[:500],
-                            duration_ms=None)
+                    .where(AgentActivityModel.id == activity_id, can_finish)
+                    .values(**finish)
                 )
                 await session.refresh(row)
             return row.to_pydantic()
@@ -4990,194 +5028,6 @@ class StorageRepository:
             return result.scalar_one() or 0
 
     # ================================================================
-    # Scheduled Tasks
-    # ================================================================
-
-    async def create_scheduled_task(
-        self,
-        name: str,
-        interval_seconds: int,
-        action_type: str,
-        next_run_at: datetime,
-        team_id: str | None = None,
-        description: str = "",
-        action_config: dict | None = None,
-    ) -> ScheduledTask:
-        """Create a scheduled task."""
-        task = ScheduledTask(
-            team_id=team_id,
-            name=name,
-            description=description,
-            interval_seconds=interval_seconds,
-            action_type=action_type,
-            action_config=action_config or {},
-            next_run_at=next_run_at,
-        )
-        orm = ScheduledTaskModel.from_pydantic(task)
-        async with get_session(self._db_url) as session:
-            session.add(orm)
-        return task
-
-    async def list_scheduled_tasks(self, team_id: str | None = None) -> list[ScheduledTask]:
-        """List scheduled tasks, optionally filtered by team_id."""
-        async with get_session(self._db_url) as session:
-            stmt = select(ScheduledTaskModel).order_by(ScheduledTaskModel.created_at.desc())
-            if team_id is not None:
-                stmt = stmt.where(ScheduledTaskModel.team_id == team_id)
-            result = await session.execute(stmt)
-            rows = result.scalars().all()
-            return [r.to_pydantic() for r in rows]
-
-    async def get_scheduled_task(self, task_id: str) -> ScheduledTask | None:
-        """Get a scheduled task by ID."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id)
-            )
-            row = result.scalar_one_or_none()
-            return row.to_pydantic() if row else None
-
-    async def update_scheduled_task(self, task_id: str, **kwargs: Any) -> ScheduledTask | None:
-        """Update a scheduled task."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id)
-            )
-            row = result.scalar_one_or_none()
-            if row is None:
-                return None
-            for key, value in kwargs.items():
-                if hasattr(row, key):
-                    setattr(row, key, value)
-            return row.to_pydantic()
-
-    async def delete_scheduled_task(self, task_id: str) -> bool:
-        """Delete a scheduled task."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                delete(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id)
-            )
-            return result.rowcount > 0  # type: ignore[union-attr]
-
-    # ================================================================
-    # Wake Sessions
-    # ================================================================
-
-    async def create_wake_session(
-        self, scheduled_task_id: str, agent_name: str, team_id: str = ""
-    ) -> WakeSession:
-        """Create a new wake session record."""
-        ws = WakeSession(
-            scheduled_task_id=scheduled_task_id,
-            agent_name=agent_name,
-            team_id=team_id,
-        )
-        orm = WakeSessionModel.from_pydantic(ws)
-        async with get_session(self._db_url) as session:
-            session.add(orm)
-        return ws
-
-    async def update_wake_session(self, session_id: str, **kwargs: Any) -> WakeSession | None:
-        """Update wake session fields (finished_at, outcome, exit_code, etc)."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(WakeSessionModel).where(WakeSessionModel.id == session_id)
-            )
-            row = result.scalar_one_or_none()
-            if row is None:
-                return None
-            for key, value in kwargs.items():
-                if hasattr(row, key):
-                    setattr(row, key, value)
-            return row.to_pydantic()
-
-    async def get_recent_wake_sessions(
-        self, agent_name: str, limit: int = 30
-    ) -> list[WakeSession]:
-        """Get recent wake sessions for an agent, ordered by started_at desc."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(WakeSessionModel)
-                .where(WakeSessionModel.agent_name == agent_name)
-                .order_by(WakeSessionModel.started_at.desc())
-                .limit(limit)
-            )
-            rows = result.scalars().all()
-            return [r.to_pydantic() for r in rows]
-
-    async def get_consecutive_failures(self, agent_name: str) -> int:
-        """Count consecutive real failures for an agent (circuit breaker logic).
-
-        Only 'error' and 'timeout' count as failures. Skips like
-        'skipped_triage', 'skipped_concurrent', 'cancelled' are ignored.
-        """
-        _failure_outcomes = {"error", "timeout"}
-        sessions = await self.get_recent_wake_sessions(agent_name, limit=30)
-        count = 0
-        for s in sessions:
-            if s.outcome in _failure_outcomes:
-                count += 1
-            elif s.outcome == "completed":
-                break
-            # skip non-failure, non-completed outcomes (triage skip, concurrent skip, etc.)
-        return count
-
-    async def has_actionable_tasks(self, agent_name: str) -> tuple[bool, str]:
-        """Check if agent has pending/running tasks assigned to them."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(TaskModel).where(
-                    TaskModel.assigned_to == agent_name,
-                    TaskModel.status.in_(["pending", "running"]),
-                )
-            )
-            tasks = result.scalars().all()
-            if tasks:
-                return True, f"{len(tasks)} actionable tasks"
-            return False, "no actionable tasks"
-
-    async def toggle_wake_agents(self, enabled: bool) -> int:
-        """Enable/disable all wake_agent scheduled tasks. Returns count affected."""
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                select(ScheduledTaskModel).where(
-                    ScheduledTaskModel.action_type == "wake_agent",
-                    ScheduledTaskModel.enabled == (not enabled),
-                )
-            )
-            tasks = result.scalars().all()
-            for t in tasks:
-                t.enabled = enabled
-            return len(tasks)
-
-    async def cleanup_old_sessions(self, days: int = 30, *, origins: Collection[str] | None = None) -> int:
-        """Delete wake sessions older than specified days. Returns count deleted."""
-        cutoff = utc_now() - timedelta(days=days)
-        async with get_session(self._db_url) as session:
-            result = await session.execute(
-                self._narrow_to_origins(delete(WakeSessionModel), WakeSessionModel, origins)
-                .where(WakeSessionModel.started_at < cutoff)
-            )
-            return result.rowcount  # type: ignore[union-attr]
-
-    async def get_due_tasks(
-        self, now: datetime, *, origins: Collection[str] | None = None,
-    ) -> list[ScheduledTask]:
-        """Get all enabled scheduled tasks whose next_run_at <= now.
-
-        ``origins`` keeps only the tasks created on those nodes (a center runs the
-        wakes of its own sessions; an edge claims those of its own).
-        """
-        async with get_session(self._db_url) as session:
-            query = select(ScheduledTaskModel).where(
-                ScheduledTaskModel.enabled == True,  # noqa: E712
-                ScheduledTaskModel.next_run_at <= now,
-            )
-            result = await session.execute(self._narrow_to_origins(query, ScheduledTaskModel, origins))
-            rows = result.scalars().all()
-            return [r.to_pydantic() for r in rows]
-
-    # ================================================================
     # Leader Briefings
     # ================================================================
 
@@ -5652,17 +5502,20 @@ class StorageRepository:
         project_id 决定这条消息在未读判定里属于哪个项目。留空的消息任何按项目查询
         的收件人都看不到——校验归校验层（路由）做，这里如实落盘。
         """
-        msg = ChannelMessage(
-            channel=channel,
-            sender=sender,
-            content=content,
-            mentions=mentions or [],
-            metadata=metadata or {},
-            project_id=project_id,
-        )
-        orm = ChannelMessageModel.from_pydantic(msg)
         async with get_session(self._db_url) as session:
-            session.add(orm)
+            # Assign created_at under the same lock as cursor advancement. A
+            # sender waiting for a connection must not land behind a later ACK.
+            if session.get_bind().dialect.name == "sqlite":
+                await begin_write(session)
+            msg = ChannelMessage(
+                channel=channel,
+                sender=sender,
+                content=content,
+                mentions=mentions or [],
+                metadata=metadata or {},
+                project_id=project_id,
+            )
+            session.add(ChannelMessageModel.from_pydantic(msg))
         return msg
 
     async def list_channel_messages(
@@ -5800,6 +5653,80 @@ class StorageRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return row.to_pydantic() if row is not None else None
 
+    async def unread_wake_messages(
+        self, project_id: str, channel: str, wake_id: str, *, limit: int, offset: int,
+    ) -> tuple[list[WakeChannelMessage], int]:
+        """Resolve a reminder in its original channel, including later mentions on other channels.
+
+        Multiple names can refer to one recipient. An ACK for any name on the
+        submission covers that message, but never another message in the group.
+        """
+        msg = ChannelMessageModel
+        row = ChannelWakeDeliveryModel
+        batch = select(
+            row.target_session_id, row.message_id, row.channel, row.mention, row.kind, row.merged_into,
+        ).where(
+            row.project_id == project_id, row.codex_wake_id == wake_id,
+            row.target_harness == HarnessId.CODEX, row.codex_route != "",
+            row.message_source == WAKE_MESSAGE_TABLE[WakeSource.CHANNEL],
+        ).cte("wake_batch")
+        owner = select(batch.c.target_session_id).where(
+            batch.c.channel == channel, batch.c.merged_into.is_(None),
+        )
+        acknowledged = channel_cursor_covers_mention(msg.project_id, msg.channel, batch.c.mention, msg.created_at)
+        # Only addresses actually routed to this thread can be acknowledged.
+        # Prefer a personal name over a task or a shared name on the same submission.
+        reader = func.coalesce(
+            func.min(case((batch.c.kind == "name", batch.c.mention))),
+            func.min(case((batch.c.kind == "task", batch.c.mention))),
+            func.min(batch.c.mention),
+        )
+        unread = select(msg.id, reader.label("reader")).join(batch, batch.c.message_id == msg.id).where(
+            msg.project_id == project_id, msg.channel == batch.c.channel, batch.c.target_session_id.in_(owner),
+        ).group_by(msg.id).having(func.max(case((acknowledged, 1), else_=0)) == 0).subquery()
+        query = select(msg, unread.c.reader).join(unread, unread.c.id == msg.id).order_by(msg.created_at, msg.id)
+        async with get_session(self._db_url) as session:
+            total = await session.scalar(select(func.count()).select_from(unread))
+            rows = await session.execute(query.offset(offset).limit(limit))
+            return [
+                WakeChannelMessage(**message.to_pydantic().model_dump(), wake_reader=mention_target(mention))
+                for message, mention in rows
+            ], total or 0
+
+    async def delivered_channel_prefix(
+        self, reader: str, channel: str, project_id: str, sources: frozenset[str],
+    ) -> datetime | None:
+        """Last timestamp before the first unread mention without a confirmed delivery.
+
+        A cursor acknowledges every message at its timestamp. A single gap therefore
+        holds back the entire group at that timestamp, even on a tie. Scan only the
+        unread mention keys, without the limit used to build a notice.
+        """
+        msg = ChannelMessageModel
+        row = ChannelWakeDeliveryModel
+        cursor = ChannelReadCursorModel
+        watermark = select(cursor.last_read_at).where(
+            cursor.reader == reader, cursor.channel == channel, cursor.project_id == project_id,
+        ).scalar_subquery()
+        delivered = select(row.id).where(
+            row.message_id == msg.id, row.message_source.in_(sources),
+            row.project_id == project_id, row.channel == channel,
+            row.mention.in_(_mention_candidates(reader)), row.stage == WakeStage.DELIVERED,
+            # A reminder reaching a turn cannot bridge a gap in the read cursor.
+            or_(row.codex_route.is_(None), row.codex_route == ""),
+        ).exists()
+        unread = select(msg.created_at, delivered.label("delivered")).where(
+            msg.project_id == project_id, msg.channel == channel,
+            or_(watermark.is_(None), msg.created_at > watermark),
+            func.json_type(msg.mentions) == "array", _mention_sql_filter(reader),
+        ).cte("unread_mentions")
+        gap = select(func.min(unread.c.created_at)).where(~unread.c.delivered).scalar_subquery()
+        prefix = select(func.max(unread.c.created_at)).where(
+            or_(gap.is_(None), unread.c.created_at < gap),
+        )
+        async with get_session(self._db_url) as session:
+            return (await session.execute(prefix)).scalar_one()
+
     async def set_channel_cursor(
         self, reader: str, channel: str, project_id: str, last_read_at: datetime
     ) -> tuple[ChannelReadCursor, bool]:
@@ -5812,112 +5739,38 @@ class StorageRepository:
         刻意不取 utc_now()：分页只拿了前 N 条时按 now 推进会静默跳过未返回的那些。
         """
         async with get_session(self._db_url) as session:
-            stmt = select(ChannelReadCursorModel).where(
-                ChannelReadCursorModel.reader == reader,
-                ChannelReadCursorModel.channel == channel,
-                ChannelReadCursorModel.project_id == project_id,
-            )
-            row = (await session.execute(stmt)).scalar_one_or_none()
-            if row is None:
-                row = ChannelReadCursorModel(
-                    reader=reader,
-                    channel=channel,
-                    project_id=project_id,
-                    last_read_at=last_read_at,
-                )
-                session.add(row)
-                return row.to_pydantic(), True
-            if ensure_utc(last_read_at) <= ensure_utc(row.last_read_at):
-                return row.to_pydantic(), False
-            row.last_read_at = last_read_at
-            return row.to_pydantic(), True
-
-    async def count_new_mentions_since(
-        self, reader: str, project_id: str, since: datetime | None
-    ) -> int:
-        """since 之后**新到达**的、点名 reader 的消息数——不看已读水位。
-
-        唤醒判据专用，与 count_channel_unread 的语义刻意不同：那个算"当前未读"，
-        用在这里会把自己变成死循环——读了但尚未 ack（或决定不 ack）的消息会让每一轮
-        轮询都判定 actionable，于是每 8 秒唤醒一次，永不停歇。
-
-        "新到达"配合调用方滚动水位才是对的：同一条消息只触发一次唤醒。这与 memo
-        信号（_memo_count）用的是同一套语义。
-
-        since 为空时返回 0：刚武装 watcher 的那一刻不应因历史消息立即触发。
-        """
-        if not reader or not project_id or since is None:
-            return 0
-        candidates = _mention_candidates(reader)
-        async with get_session(self._db_url) as session:
-            stmt = (
-                select(ChannelMessageModel)
-                .where(
-                    ChannelMessageModel.project_id == project_id,
-                    ChannelMessageModel.created_at > since,
-                    _mention_sql_filter(reader),
-                )
-                .order_by(ChannelMessageModel.created_at.desc())
-                .limit(_MENTION_SCAN_CAP)
-            )
-            rows = (await session.execute(stmt)).scalars().all()
-        return sum(1 for r in rows if _mentions_hit(r.mentions, candidates))
+            # Read under the write lock so an older ACK cannot overwrite a turn
+            # that was committing as the ACK arrived. A turn already holds it.
+            if session.get_bind().dialect.name == "sqlite":
+                await begin_write(session)
+            return await channel_inbox.advance_name_cursor(session, reader, channel, project_id, last_read_at)
 
     async def count_channel_unread(
         self, reader: str, project_id: str
     ) -> tuple[list[dict[str, Any]], bool]:
-        """统计 reader 在 project 下每个频道的未读，返回 (逐频道明细, 是否被截断)。
-
-        未读 = mentions 整值命中 reader AND project_id 相符 AND created_at > 该频道水位。
-        缺水位按 epoch 算（即全部算未读），且**本方法绝不写库**——读路径补水位会把
-        "第一次查看"变成"已读全部"，正好埋掉这个功能要暴露的存量消息。
-
-        频道集合由数据本身决定（本方法即枚举），不需要额外的"列频道"接口。
-        """
-        candidates = _mention_candidates(reader)
+        """Return unread summaries for one addressed name and whether any were omitted."""
         async with get_session(self._db_url) as session:
-            stmt = (
-                select(ChannelMessageModel)
-                .where(
-                    ChannelMessageModel.project_id == project_id,
-                    _mention_sql_filter(reader),
-                )
-                .order_by(ChannelMessageModel.created_at.desc())
-                .limit(_MENTION_SCAN_CAP)
+            return await channel_inbox.count_unread_for_names(
+                session, project_id, (reader,), limit=_MENTION_SCAN_CAP,
             )
-            rows = list((await session.execute(stmt)).scalars().all())
 
-            cur_stmt = select(ChannelReadCursorModel).where(
-                ChannelReadCursorModel.reader == reader,
-                ChannelReadCursorModel.project_id == project_id,
+    async def count_inbox_unread(
+        self, reader: str, project_id: str, *, session_id: str = "",
+    ) -> tuple[list[dict[str, Any]], bool, str]:
+        """Read channel summaries, truncation, and the reader name from one inbox snapshot."""
+        async with get_session(self._db_url) as session:
+            return await channel_inbox.count_unread(
+                session, reader, project_id, session_id=session_id, limit=_MENTION_SCAN_CAP,
             )
-            cursors = {
-                c.channel: ensure_utc(c.last_read_at)
-                for c in (await session.execute(cur_stmt)).scalars().all()
-            }
 
-        truncated = len(rows) >= _MENTION_SCAN_CAP
-        per_channel: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            if not _mentions_hit(row.mentions, candidates):
-                continue
-            created = ensure_utc(row.created_at)
-            cursor = cursors.get(row.channel)
-            if cursor is not None and created <= cursor:
-                continue
-            slot = per_channel.setdefault(
-                row.channel,
-                {
-                    "channel": row.channel,
-                    "count": 0,
-                    "latest_sender": row.sender,
-                    "latest_excerpt": _first_line(row.content),
-                    "latest_at": created,
-                },
+    async def ack_inbox(
+        self, reader: str, channel: str, project_id: str, last_read_at: datetime, *, session_id: str = "",
+    ) -> tuple[ChannelReadCursor, bool, tuple[str, ...]]:
+        """Advance eligible cursors and return the receipt, whether any moved, and the inbox names."""
+        async with get_session(self._db_url) as session:
+            return await channel_inbox.acknowledge(
+                session, reader, channel, project_id, last_read_at, session_id=session_id,
             )
-            slot["count"] += 1
-            # rows 已按 created_at 降序，首个落到某频道的即该频道最新一条
-        return sorted(per_channel.values(), key=lambda s: s["latest_at"], reverse=True), truncated
 
     # ── Reports ────────────────────────────────────────────────
 
@@ -9080,10 +8933,9 @@ class StorageRepository:
         矛盾态自愈等修复看起来"没生效"。优雅关闭时把租约让出来，新实例即刻接管。
 
         ``lock_wait``（秒）给退出路径用：库被别的进程锁着时最多等这么久就放弃并抛
-        ``sqlite3.OperationalError``，由 TTL 兜底。异步引擎做不到——连接的 busy_timeout
-        固定 30s，而超时取消的收尾（关连接）排在等锁的语句后面，照样等到锁释放——
-        所以文件库走一条独立的标准库连接，busy 超时就是 ``lock_wait``，在工作线程里跑，
-        不取消任何东西。内存库没有别的进程能锁它，照常走引擎。
+        ``sqlite3.OperationalError``，由 TTL 兜底。文件库走一条独立的标准库连接，
+        busy 超时就是 ``lock_wait``，在工作线程里跑，不取消任何东西。内存库没有别的
+        进程能锁它，照常走引擎。
         """
         sql = (
             "UPDATE governance_lease SET holder = '', expires_at = NULL, "

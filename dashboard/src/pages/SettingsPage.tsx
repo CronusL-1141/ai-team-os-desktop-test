@@ -21,6 +21,9 @@ import { ModelSelect } from '@/components/shared/ModelSelect';
 import { useAvailableModels, useDefaultModel, useSetDefaultModel } from '@/api/models';
 import { LanguageContext, type LanguageMode, useT } from '@/i18n';
 import { useApiVersion } from '@/api/health';
+import { SessionLaunchCard } from '@/components/settings/SessionLaunchCard';
+import { DesktopSettingsCard } from '@/components/settings/DesktopSettingsCard';
+import { WakePushCard } from '@/components/settings/WakePushCard';
 
 export function SettingsPage() {
   const version = useApiVersion();
@@ -96,6 +99,7 @@ export function SettingsPage() {
 
         {/* Tab 1: 通用设置 */}
         <TabsContent value={0}>
+          <DesktopSettingsCard />
           {/* 模型治理：可用清单=文件真相源自动拉取（docs/model-governance-design.md） */}
           <Card className="mb-6">
             <CardHeader>
@@ -216,6 +220,10 @@ export function SettingsPage() {
               </div>
             </CardContent>
           </Card>
+          <div className="mt-6 space-y-6">
+            <WakePushCard />
+            <SessionLaunchCard />
+          </div>
         </TabsContent>
 
         {/* Tab 2: 基础设施 */}

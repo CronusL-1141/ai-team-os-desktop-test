@@ -14,6 +14,7 @@ section (hook_core) they use on a real machine.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -86,6 +87,16 @@ def _isolating_templates(folder: Path) -> list[str]:
     return [name for name, meta in parsed.items() if "isolation" in meta]
 
 
+def _committed_versions(source: str):
+    """Every committed version of ``source`` (path in this repository), newest first, from its history."""
+    log = subprocess.run(["git", "-C", str(REPO_ROOT), "log", "--format=%H", "--", source],
+                         capture_output=True, text=True)
+    for commit in log.stdout.split() if log.returncode == 0 else ():
+        shown = subprocess.run(["git", "-C", str(REPO_ROOT), "show", f"{commit}:{source}"], capture_output=True)
+        if shown.returncode == 0:
+            yield shown.stdout
+
+
 def _ledger_version(relative: str) -> bytes:
     """Bytes the asset ledger records for ``relative`` (path under the config folder) that the tree no longer ships.
 
@@ -95,12 +106,9 @@ def _ledger_version(relative: str) -> bytes:
     source = f"plugin/{relative}"
     current = (REPO_ROOT / source).read_bytes() if (REPO_ROOT / source).is_file() else None
     recorded = ledgers.load(ASSET_LEDGER).versions(relative)
-    log = subprocess.run(["git", "-C", str(REPO_ROOT), "log", "--format=%H", "--", source],
-                         capture_output=True, text=True)
-    for commit in log.stdout.split() if log.returncode == 0 else ():
-        shown = subprocess.run(["git", "-C", str(REPO_ROOT), "show", f"{commit}:{source}"], capture_output=True)
-        if shown.returncode == 0 and shown.stdout != current and ledgers.content_sha256(shown.stdout) in recorded:
-            return shown.stdout
+    for data in _committed_versions(source):
+        if data != current and ledgers.content_sha256(data) in recorded:
+            return data
     pytest.skip(f"no older ledger version of {source} in this clone's history")
 
 
@@ -150,7 +158,7 @@ class TestCopySkills:
         Replaces "update overwrites whatever is there": bytes the ledger never saw are the user's.
         """
         config = fake_home / ".claude"
-        stale, edited = "skills/os-release/SKILL.md", "skills/meeting-facilitate/SKILL.md"
+        stale, edited = "skills/os-workflow/SKILL.md", "skills/meeting-facilitate/SKILL.md"
         _seed(config, {stale: _ledger_version(stale), edited: USERS_BYTES})
 
         install_mod.copy_skills(REPO_ROOT, overwrite=True)
@@ -158,6 +166,32 @@ class TestCopySkills:
         assert (config / stale).read_bytes() == (REPO_ROOT / "plugin" / stale).read_bytes()
         assert (config / edited).read_bytes() == USERS_BYTES
         assert f"[KEEP] {config / edited}:" in capsys.readouterr().out
+
+    def test_update_retires_the_release_checklist_only_in_the_bytes_the_os_shipped(self, install_mod, fake_home,
+                                                                                  capsys):
+        """The release checklist left the plugin for this repository's .claude/skills (ruling of 2026-12-08, item 2).
+
+        An update over a release that installed it removes the copy that still holds the bytes
+        the OS shipped, with the skill folder it empties; an edited copy is the user's and stays,
+        named. The shipped bytes come from git history, not from the ledger under test.
+        """
+        config = fake_home / ".claude"
+        installed = config / "skills" / "os-release" / "SKILL.md"
+        shipped = next(_committed_versions("plugin/skills/os-release/SKILL.md"), None)
+        if shipped is None:
+            pytest.skip("no committed version of the release checklist in this clone's history")
+        _seed(config, {"skills/os-release/SKILL.md": shipped})
+
+        install_mod.copy_skills(REPO_ROOT, overwrite=True)
+
+        assert not installed.parent.exists(), "the checklist in the OS's bytes survived the update"
+
+        _seed(config, {"skills/os-release/SKILL.md": USERS_BYTES})
+        capsys.readouterr()
+        install_mod.copy_skills(REPO_ROOT, overwrite=True)
+
+        assert installed.read_bytes() == USERS_BYTES
+        assert f"[KEEP] {installed}:" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -192,18 +226,24 @@ class TestCopyCommands:
         assert (config / edited).read_bytes() == USERS_BYTES
         assert f"[KEEP] {config / edited}:" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("name", ["os-init.md", "os-watcher.md"])
     @pytest.mark.parametrize("overwrite", [False, True], ids=["install", "update"])
-    def test_a_retired_command_goes_only_in_the_bytes_the_os_shipped(self, install_mod, fake_home, capsys, overwrite):
+    def test_a_retired_command_goes_only_in_the_bytes_the_os_shipped(
+        self, install_mod, fake_home, capsys, overwrite, name,
+    ):
         """A command deleted from plugin/commands/ goes while it holds a version the ledger's retired group lists.
 
         Replaces "every name on RETIRED_COMMAND_FILES is deleted": under a retired name,
         bytes the OS never shipped are the user's and stay, named; other files are untouched.
+        os-watcher.md muted the turn-end guard and went with it (wake design §9.2).
         """
         config = fake_home / ".claude"
-        retired, other = config / "commands" / "os-init.md", config / "commands" / "user-custom.md"
-        assert "commands/os-init.md" in ledgers.load(ASSET_LEDGER).retired
-        _seed(config, {"commands/os-init.md": _ledger_version("commands/os-init.md"),
-                       "commands/user-custom.md": b"keep"})
+        relative = f"commands/{name}"
+        retired, other = config / relative, config / "commands" / "user-custom.md"
+        assert name in install_mod.RETIRED_COMMAND_FILES, "the asset backup's manifest reads the retired names here"
+        assert not (PLUGIN_COMMANDS / name).exists(), "a retired command is still shipped"
+        assert relative in ledgers.load(ASSET_LEDGER).retired
+        _seed(config, {relative: _ledger_version(relative), "commands/user-custom.md": b"keep"})
 
         install_mod.copy_commands(REPO_ROOT, overwrite=overwrite)
 
@@ -526,6 +566,12 @@ def _is_stub(path: Path) -> bool:
     return hook_versions.sha256(path.read_bytes()) in hook_versions.STUB_SHA256
 
 
+def _registration(runtime: Path, script: str, arg: str = "") -> dict:
+    """A settings.json hook entry as an earlier installer wrote it: ``script`` at the chain root ``runtime``."""
+    text = f'"/py" "{runtime}/{script}"'
+    return {"type": "command", "command": f"{text} {arg}" if arg else text, "timeout": 5}
+
+
 def _assert_retired_gone(home: Path, names: list[str]) -> None:
     """Design §3.4: a retired entry is no longer registered, and at the chain root it is absent or an entry stub."""
     commands = _commands(home)
@@ -660,9 +706,7 @@ class TestRegisterHooks:
         for name in ("cc_task_bridge.py", "meeting_ecosystem_writeback.py"):
             (runtime / name).write_text("# previous release", encoding="utf-8")
 
-        def cmd(script: str, arg: str = "") -> dict:
-            text = f'"/py" "{runtime}/{script}"'
-            return {"type": "command", "command": f"{text} {arg}" if arg else text, "timeout": 5}
+        cmd = functools.partial(_registration, runtime)
 
         (config / "settings.json").write_text(json.dumps({"hooks": {
             "PreToolUse": [{"matcher": "Agent|Bash|Edit|Write|Workflow",
@@ -691,6 +735,41 @@ class TestRegisterHooks:
         completed = [h["command"] for g in hooks["TaskCompleted"] for h in g["hooks"]]
         assert len(completed) == 1 and completed[0].endswith('send_event.py" TaskCompleted')
         _assert_retired_gone(fake_home, ["cc_task_bridge.py", "meeting_ecosystem_writeback.py"])
+
+    def test_update_clears_the_turn_end_guard(self, install_mod, fake_home):
+        """v1.19.0: a mention wakes an idle session itself, so the guard that made it arm a watcher goes.
+
+        An update removes both of the guard's registrations the installer wrote (Stop and
+        UserPromptSubmit user-prompt), and the module form its settings example taught,
+        while the other hooks on those two events stay exactly once.
+        """
+        config = fake_home / ".claude"
+        runtime = _chain(fake_home)
+        runtime.mkdir(parents=True)
+        (runtime / "turn_end_guard.py").write_text("# previous release", encoding="utf-8")
+
+        cmd = functools.partial(_registration, runtime)
+
+        (config / "settings.json").write_text(json.dumps({"hooks": {
+            "Stop": [
+                {"hooks": [cmd("send_event.py", "Stop"), cmd("turn_end_guard.py")]},
+                {"hooks": [{"type": "command", "command": "python3 -m aiteam.hooks.turn_end_guard", "timeout": 5}]},
+            ],
+            "UserPromptSubmit": [{"hooks": [
+                cmd("context_tracker.py"), cmd("channel_unread.py", "leader-cc"),
+                cmd("turn_end_guard.py", "user-prompt"), cmd("agent_watermark.py", "user-prompt"),
+            ]}],
+        }}), encoding="utf-8")
+
+        install_mod.switch_hook_chains(REPO_ROOT, [config])[config].finish()
+
+        assert install_mod.FAILED == []
+        commands = _commands(fake_home)
+        assert not any("turn_end_guard" in c for c in commands), "a guard registration survived the update"
+        for kept in ('send_event.py" Stop', 'context_tracker.py"', 'channel_unread.py" leader-cc',
+                     'agent_watermark.py" user-prompt'):
+            assert sum(c.endswith(kept) for c in commands) == 1, f"{kept} is not registered exactly once"
+        _assert_retired_gone(fake_home, ["turn_end_guard.py"])
 
     def test_retired_hooks_are_gone_from_every_registration_surface(self, install_mod):
         """Retired means absent from both manifests and both hook trees, never half-retired."""

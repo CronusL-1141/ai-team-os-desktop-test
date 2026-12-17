@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from datetime import timedelta
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from aiteam.api import deps
+from aiteam.api import deps, session_presence
 from aiteam.api import event_bus as bus_module
 from aiteam.api.event_bus import EventBus
 from aiteam.api.hook_translator import HookTranslator
@@ -22,8 +23,11 @@ from aiteam.clock import utc_now
 from aiteam.memory.store import MemoryStore
 from aiteam.orchestrator.team_manager import TeamManager
 from aiteam.services.agent_liveness import AUTO_OFFLINE_KEY
+from aiteam.storage.channel_identities import ChannelIdentityStore
 from aiteam.storage.connection import get_engine
 from aiteam.storage.repository import StorageRepository
+from aiteam.types import HookEventAnswer
+from plugin.harness.codex.hooks import hook_core
 from plugin.harness.codex.hooks.codex_observation import enrich_payload, preserve_identity
 from plugin.harness.codex.hooks.hook_core import ESSENTIAL_FIELDS, MAX_PAYLOAD_BYTES
 
@@ -72,6 +76,8 @@ async def capture_api(tmp_path, monkeypatch):
                 project_id=project.json()["data"]["id"],
             )
     finally:
+        # A hook may return before its background SQLite writes finish.
+        await translator.drain(5)
         await get_engine(db_url).dispose()
 
 
@@ -96,6 +102,7 @@ async def _post(env, payload: dict) -> dict:
     assert "must-not-be-selected" not in json.dumps(captured)
     response = await env.client.post("/api/hooks/event", json=captured)
     assert response.status_code == 200, response.text
+    HookEventAnswer.model_validate(response.json())  # what it declares to the interface check (I44)
     return response.json()
 
 
@@ -108,6 +115,118 @@ async def _roster(env) -> list[dict]:
         assert response.status_code == 200, response.text
         rows.extend(response.json()["data"])
     return rows
+
+
+@pytest.mark.parametrize(
+    ("config", "sqlite_env", "state_dir"),
+    [
+        ('sqlite_home = "../shared state"', "ignored", "shared state"),
+        ('sqlite_home = "~/shared state"', "ignored", "home/shared state"),
+        (None, "  env state  ", "project/env state"),
+        ('[other]\nsqlite_home = "ignored"', "~/env state", "home/env state"),
+        (None, "  ", "account"),
+        ("sqlite_home = [", "ignored", "account"),
+        ("sqlite_home = 12", "ignored", "account"),
+        ("directory", "ignored", "account"),
+    ],
+    ids=["config-wins", "config-tilde", "env-relative", "top-level-only", "home", "bad-toml", "bad-type", "unreadable"],
+)
+async def test_hook_finds_native_metadata_in_the_selected_sqlite_home(
+    capture_api, tmp_path, monkeypatch, config, sqlite_env, state_dir,
+) -> None:
+    env = capture_api
+    account = tmp_path / "account"
+    account.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(account))
+    monkeypatch.setenv("CODEX_SQLITE_HOME", sqlite_env)
+    config_path = account / "config.toml"
+    if config == "directory":
+        config_path.mkdir()
+    elif config is not None:
+        config_path.write_text(config, encoding="utf-8")
+    _thread(env, ROOT, model="observed-sqlite-home-model")
+    state = tmp_path / state_dir / env.state.name
+    state.parent.mkdir(parents=True, exist_ok=True)
+    env.state.rename(state)
+
+    captured = enrich_payload(_payload(env, ROOT), core=hook_core)
+    assert captured["codex_home_dir"] == str(account)
+    response = await env.client.post("/api/hooks/event", json=captured)
+    assert response.status_code == 200
+    rows = await _roster(env)
+    assert [(row["session_id"], row["model"]) for row in rows] == [(ROOT, "observed-sqlite-home-model")]
+    assert await ChannelIdentityStore(env.repo.db_url).codex_home_dir(ROOT) == account
+
+
+async def test_live_root_queue_home_survives_other_events_and_tracks_resume(capture_api, tmp_path):
+    env = capture_api
+    previous = tmp_path / "previous-home"
+    resumed = tmp_path / "resumed-home"
+    other = tmp_path / "other-home"
+    store = ChannelIdentityStore(env.repo.db_url)
+    _thread(env, ROOT)
+    _thread(env, CHILD, parent=ROOT, nickname="Ohm")
+
+    await _post(env, _payload(env, ROOT, codex_home_dir=str(previous)))
+    await _post(env, _payload(env, CHILD, "SubagentStart", codex_home_dir=str(other)))
+    await _post(env, _payload(env, ROOT, "UserPromptSubmit"))
+    assert await store.codex_home_dir(ROOT) == previous
+    assert await store.codex_home_dir(CHILD) is None
+
+    await _post(env, _payload(env, ROOT, codex_home_dir=str(resumed)))
+    assert await store.codex_home_dir(ROOT) == resumed
+    await _post(env, _payload(env, ROOT))
+    assert await store.codex_home_dir(ROOT) is None
+    await _post(env, _payload(env, ROOT, "UserPromptSubmit", codex_home_dir=str(resumed)))
+    assert await store.codex_home_dir(ROOT) == resumed
+    await _post(env, _payload(env, ROOT, "UserPromptSubmit", codex_home_dir="relative-home"))
+    assert await store.codex_home_dir(ROOT) is None
+
+
+@pytest.mark.parametrize("replay", [
+    pytest.param({"_hook_replay": True}, id="malformed-legacy"),
+    pytest.param({"_codex_completion_replay": True}, id="completion"),
+])
+async def test_codex_replay_cannot_populate_or_replace_the_queue_home(capture_api, tmp_path, replay):
+    env = capture_api
+    root_home = tmp_path / "root-home"
+    replay_home = tmp_path / "replay-home"
+    store = ChannelIdentityStore(env.repo.db_url)
+    _thread(env, ROOT)
+    payload = _payload(env, ROOT, "PostToolUse", tool_name="exec_command",
+                       codex_home_dir=str(replay_home), **replay)
+
+    await _post(env, payload)
+    assert await store.codex_home_dir(ROOT) is None
+    await _post(env, _payload(env, ROOT, codex_home_dir=str(root_home)))
+    await _post(env, payload)
+    assert await store.codex_home_dir(ROOT) == root_home
+
+
+async def test_queue_home_reads_the_latest_duplicate_leader_observation(capture_api, tmp_path):
+    env = capture_api
+    root_home = tmp_path / "root-home"
+    store = ChannelIdentityStore(env.repo.db_url)
+    _thread(env, ROOT)
+    started = await _post(env, _payload(env, ROOT, codex_home_dir=str(root_home)))
+    current = await env.repo.get_agent(started["agent_id"])
+    legacy = await env.repo.create_agent(
+        current.team_id, "Old Codex Leader", "leader", session_id=ROOT, harness="codex",
+    )
+
+    assert await store.codex_home_dir(ROOT) == root_home
+    await env.repo.update_agent(
+        legacy.id, last_active_at=current.last_active_at, codex_home_dir=str(tmp_path / "other-home"),
+    )
+    assert await store.codex_home_dir(ROOT) is None
+    await env.repo.update_agent(
+        legacy.id, last_active_at=current.last_active_at + timedelta(seconds=1), codex_home_dir=None,
+    )
+    assert await store.codex_home_dir(ROOT) is None
 
 
 async def test_root_metadata_round_trip_and_repeated_start_keep_one_leader(capture_api) -> None:
@@ -135,6 +254,117 @@ async def test_root_metadata_round_trip_and_repeated_start_keep_one_leader(captu
     assert {row["session_id"] for row in rows} == {ROOT, same_prefix}
     assert len({row["team_id"] for row in rows}) == 2
     assert all(row["role"] == "leader" for row in rows)
+
+
+@pytest.fixture
+def codex_host_lookup(monkeypatch):
+    hosts = {31001: (41001, 1720000000.125), 31002: (41002, 1720000001.25)}
+    looked_up = []
+
+    def resolve(parent_pid):
+        looked_up.append(parent_pid)
+        return hosts.get(parent_pid)
+
+    monkeypatch.setattr(session_presence, "codex_host_process", resolve)
+    return looked_up
+
+
+async def test_a_root_event_cannot_attribute_the_previous_process_home_to_a_new_host(
+    capture_api, codex_host_lookup, tmp_path,
+):
+    env = capture_api
+    store = ChannelIdentityStore(env.repo.db_url)
+    _thread(env, ROOT)
+    previous = tmp_path / "previous"
+    await _post(env, _payload(env, ROOT, codex_parent_pid=31001, codex_home_dir=str(previous)))
+    await _post(env, _payload(env, ROOT, "UserPromptSubmit", codex_parent_pid=31001))
+    assert await store.codex_home_dir(ROOT) == previous
+    await _post(env, _payload(env, ROOT, "UserPromptSubmit", codex_parent_pid=31002))
+    assert await store.codex_home_dir(ROOT) is None
+
+
+async def test_live_root_observations_replace_the_leader_process_only(capture_api, codex_host_lookup):
+    env = capture_api
+    legacy_header = Path(env.cwd) / "legacy-root.jsonl"
+    legacy_header.write_text(json.dumps({
+        "type": "session_meta", "payload": {"id": ROOT, "source": "cli"},
+    }) + "\n", encoding="utf-8")
+    await _post(env, _payload(env, ROOT, transcript_path=str(legacy_header), codex_parent_pid=31001))
+    leader, = await _roster(env)
+    assert (leader["codex_host_pid"], leader["codex_host_started_at"]) == (41001, 1720000000.125)
+
+    _thread(env, ROOT)
+    _thread(env, CHILD, parent=ROOT, nickname="Ohm")
+    await _post(env, _payload(env, CHILD, "SubagentStart", codex_parent_pid=31002))
+    await _post(env, _payload(env, ROOT, "PreToolUse", tool_name="exec_command", codex_parent_pid=31002))
+    rows = {row["role"]: row for row in await _roster(env)}
+    leader = rows.pop("leader")
+    assert (leader["codex_host_pid"], leader["codex_host_started_at"]) == (41002, 1720000001.25)
+    member, = rows.values()
+    assert (member["codex_host_pid"], member["codex_host_started_at"]) == (None, None)
+    assert codex_host_lookup == [31001, 31002]
+
+
+@pytest.mark.parametrize("marker", ["hook-replay", "malformed-marker", "completion-replay"])
+async def test_codex_replays_cannot_replace_the_process(capture_api, codex_host_lookup, marker):
+    env = capture_api
+    _thread(env, ROOT)
+    await _post(env, _payload(env, ROOT, codex_parent_pid=31001))
+    before, = await _roster(env)
+    replay = {
+        "hook-replay": {"_hook_replay": {"origin_at": (utc_now() - timedelta(hours=1)).isoformat()}},
+        "malformed-marker": {"_hook_replay": True},
+        "completion-replay": {"_codex_completion_replay": True},
+    }[marker]
+    await _post(env, _payload(
+        env, ROOT, "PostToolUse", tool_name="exec_command", codex_parent_pid=31002, **replay,
+    ))
+    after, = await _roster(env)
+    assert (after["codex_host_pid"], after["codex_host_started_at"]) == (41001, 1720000000.125)
+    assert after["last_active_at"] == before["last_active_at"]
+    assert codex_host_lookup == [31001]
+
+
+async def test_codex_replays_cannot_make_a_new_leader_present(capture_api, codex_host_lookup):
+    env = capture_api
+    _thread(env, ROOT)
+    await _post(env, _payload(
+        env, ROOT, "PostToolUse", tool_name="exec_command", codex_parent_pid=31001,
+        _hook_replay={"origin_at": (utc_now() - timedelta(hours=1)).isoformat()},
+    ))
+    leader, = await _roster(env)
+    assert leader["last_active_at"] is None
+    assert (leader["codex_host_pid"], leader["codex_host_started_at"]) == (None, None)
+    assert codex_host_lookup == []
+
+
+@pytest.mark.parametrize("latest", [
+    pytest.param({}, id="old-adapter"),
+    pytest.param({"codex_parent_pid": 31003}, id="unresolved-parent"),
+])
+async def test_codex_live_hooks_without_a_known_process_clear_the_stale_pair(
+    capture_api, codex_host_lookup, latest,
+):
+    env = capture_api
+    _thread(env, ROOT)
+    await _post(env, _payload(env, ROOT, codex_parent_pid=31001))
+    await _post(env, _payload(env, ROOT, **latest))
+    leader, = await _roster(env)
+    assert (leader["codex_host_pid"], leader["codex_host_started_at"]) == (None, None)
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "UserPromptSubmit"])
+async def test_codex_root_activity_is_refreshed_by_a_live_non_tool_hook(capture_api, event):
+    env = capture_api
+    _thread(env, ROOT)
+    started = await _post(env, _payload(env, ROOT))
+    before = utc_now() - timedelta(minutes=11)
+    await env.repo.update_agent(started["agent_id"], last_active_at=before)
+
+    await _post(env, _payload(env, ROOT, event))
+    leader = await env.repo.get_agent(started["agent_id"])
+    assert leader.last_active_at > before
+    assert leader.status == "busy"
 
 
 async def test_legacy_prefix_team_collision_recovers_exact_root_without_reopening_foreign_team(capture_api) -> None:
@@ -316,6 +546,61 @@ async def test_codex_root_touch_cannot_overwrite_a_concurrent_manual_stop(captur
         tool_input={}, tool_response="ok", source_observed_at=utc_now().isoformat(),
     ))
     assert (await env.repo.get_agent(root.id)).status == "offline"
+
+
+async def test_a_slow_root_registration_does_not_block_other_codex_threads(capture_api, monkeypatch):
+    env = capture_api
+    _thread(env, ROOT)
+    _thread(env, OTHER)
+    await _post(env, _payload(env, OTHER))
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    create = env.repo.get_or_create_team
+
+    async def slow_registration(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(env.repo, "get_or_create_team", slow_registration)
+    registering = asyncio.create_task(_post(env, _payload(env, ROOT)))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        completed = await asyncio.wait_for(_post(env, _payload(
+            env, OTHER, "PostToolUse", tool_name="shell", tool_use_id="other-call", tool_response="ok",
+        )), timeout=5)
+        assert completed["completion_recorded"] is True
+    finally:
+        resume.set()
+        await registering
+
+
+async def test_root_tools_do_not_materialize_the_sessions_subagents(capture_api):
+    from sqlalchemy import event
+
+    from aiteam.storage.models import AgentModel
+
+    env = capture_api
+    _thread(env, ROOT)
+    _thread(env, CHILD, parent=ROOT, nickname="Ohm")
+    await _post(env, _payload(env, ROOT))
+    await _post(env, _payload(env, CHILD))
+    # SessionStart schedules usage capture for the child. Measure only the root's tool calls.
+    translator = env.app.dependency_overrides[deps.get_hook_translator]()
+    assert await translator.drain(timeout=10)
+    loads = []
+
+    def observe_row(row, context):
+        loads.append(row.cc_tool_use_id)
+
+    event.listen(AgentModel, "load", observe_row)
+    try:
+        for kind in ("PreToolUse", "PostToolUse"):
+            await _post(env, _payload(env, ROOT, kind, tool_name="shell", tool_use_id="local-call"))
+    finally:
+        event.remove(AgentModel, "load", observe_row)
+    assert ROOT in loads
+    assert CHILD not in loads
 
 
 async def test_child_own_session_start_uses_nickname_and_never_ends_parent(capture_api) -> None:

@@ -23,8 +23,8 @@ async def repo():
     await close_db()
 
 
-@pytest_asyncio.fixture()
-async def client(repo):
+@pytest.fixture()
+def client(repo):
     from fastapi.testclient import TestClient
 
     from aiteam.api import deps
@@ -33,7 +33,7 @@ async def client(repo):
     app = create_app()
     app.dependency_overrides[deps.get_repository] = lambda: repo
     app.dependency_overrides[deps.get_scoped_repository] = lambda: repo
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://127.0.0.1") as c:
         yield c
 
 

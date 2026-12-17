@@ -11,16 +11,20 @@ from aiteam.session_env import scrub_process_env
 
 scrub_process_env()
 
+import asyncio
 import logging
+import multiprocessing
 import os
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+import sys
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aiteam import __version__
 from aiteam.api.account_monitor_lifecycle import account_monitor_lifespan
@@ -31,11 +35,17 @@ from aiteam.api.lifecycle_diagnostics import (
     observe_signals,
     record_lifecycle_event,
 )
+from aiteam.api.local_boundary import DEV_ORIGIN_PATTERN, LocalBoundaryMiddleware
 from aiteam.api.routes import api_router
-from aiteam.paths import DataDirMissing, cc_config_dir, resolve_data_dir
-from aiteam.storage.connection import default_db_url
+from aiteam.local_access import configured_hosts
+from aiteam.paths import DataDirMissing, bind_api_data_dir, cc_config_dir, is_loopback_host, resolve_data_dir
+from aiteam.runtime import provider, registry, source_snapshot
+from aiteam.services.pricing_refresh import stop_refresh as stop_price_refresh
+from aiteam.storage.connection import default_db_url, sqlite_file
+from aiteam.storage.local_service import ServiceRecordUnreadable, ServiceRefused, hold_service_lock, publish_address
+from aiteam.storage.schema_generation import SchemaTooNew
 from aiteam.sync.surface import route_surface
-from aiteam.types import RouteSurface
+from aiteam.types import RouteSurface, RuntimeStatus
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +66,8 @@ def _complete_build(candidate: Path) -> bool:
 def pick_dashboard_dist(project_root: Path, plugin_root: str = "", cache_base: Path | None = None) -> Path | None:
     """The Dashboard build to serve, or None.
 
+    A packaged process is bound to its bundled Dashboard. Otherwise:
+
     1. ``$CLAUDE_PLUGIN_ROOT/dashboard-dist``: a marketplace install serves its own build.
     2. A source checkout has two builds: ``dashboard/dist`` (a local build, never
        tracked) and ``plugin/dashboard-dist`` (tracked, updated by every pull).
@@ -64,6 +76,14 @@ def pick_dashboard_dist(project_root: Path, plugin_root: str = "", cache_base: P
        kept serving the old interface (task e873e445).
     3. The marketplace cache in the Claude Code config folder.
     """
+    from aiteam.desktop import layout
+
+    if version := layout.running_version():
+        dashboard = version / "dashboard"
+        if layout.dashboard_ready(dashboard):
+            return dashboard
+        logger.error("桌面版缺少完整的前端资源，请修复安装。%s", dashboard)
+        return None
     if plugin_root:
         candidate = Path(plugin_root) / "dashboard-dist"
         if candidate.is_dir() and (candidate / "index.html").exists():
@@ -103,30 +123,210 @@ def _get_mcp_http_app():
     return _mcp_http_app
 
 
+# The values uvicorn's command line (Click) takes as true for a flag given as a variable.
+_TRUE_FLAG_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+
+
+def _uvicorn_workers() -> int:
+    """How many worker processes the uvicorn running this process starts.
+
+    A worker is a multiprocessing child and carries its parent's argv and environment.
+    uvicorn's precedence: ``--workers``, then ``UVICORN_WORKERS`` (its command line
+    reads every option from a ``UVICORN_*`` variable), then ``WEB_CONCURRENCY``, then
+    one. Reloading (``--reload`` or ``UVICORN_RELOAD``) runs one child at a time.
+    """
+    if multiprocessing.parent_process() is None:
+        return 1
+    if "--reload" in sys.argv or os.environ.get("UVICORN_RELOAD", "").lower() in _TRUE_FLAG_VALUES:
+        return 1
+    workers = (_command_line_value("--workers") or os.environ.get("UVICORN_WORKERS")
+               or os.environ.get("WEB_CONCURRENCY", "1"))
+    try:
+        return int(workers)
+    except ValueError:
+        return 1
+
+
+def _command_line_value(option: str) -> str | None:
+    """The last value *option* is given on this process's command line, if any."""
+    value = None
+    for index, arg in enumerate(sys.argv):
+        if arg == option and index + 1 < len(sys.argv):
+            value = sys.argv[index + 1]
+        elif arg.startswith(option + "="):
+            value = arg.partition("=")[2]
+    return value
+
+
+@contextmanager
+def _sole_service(app: FastAPI) -> Iterator[Path | None]:
+    """Be the database's only API process for the block, or refuse to start, before
+    anything opens the database (docs/shared-local-service-design.md 4.3). Yields the
+    database whose service lock is held; None for an in-memory one, this process's alone.
+
+    Another process holding the service lock: ServiceLockHeld. Several uvicorn
+    workers would each try to be the service; refused in every worker alike, so none
+    opens the database (a recent uvicorn then stops, an older one restarts them).
+    ``app.state.service_database`` names the database while the lock is held.
+    """
+    if (workers := _uvicorn_workers()) > 1:
+        raise ServiceRefused(
+            f"一份数据库只能由一个 API 进程服务，uvicorn 不能以 {workers} 个 worker 启动"
+            "（--workers、UVICORN_WORKERS 或 WEB_CONCURRENCY），本进程退出。")
+    database = sqlite_file(default_db_url())
+    if database is None:
+        yield None
+        return
+    with hold_service_lock(database):
+        app.state.service_database = database
+        try:
+            yield database
+        finally:
+            app.state.service_database = None
+
+
+class _RuntimePublication:
+    """One publication shared by the listener and any first real request."""
+
+    def __init__(self, app: FastAPI) -> None:
+        self.app = app
+        self.task: asyncio.Task[None] | None = None
+        self.recorded_url: str | None = None
+        self.previous_port: int | None = None
+        self.complete = False
+        self.published_legacy_pid = False
+
+    async def ready(self) -> None:
+        """The launcher calls this after the server has started listening."""
+        if url := os.environ.get("AITEAM_RUNTIME_URL"):
+            self.app.state.runtime_manager = registry.runtime_manager()
+            await self.publish(url)
+
+    async def publish(self, url: str) -> None:
+        database = getattr(self.app.state, "service_database", None)
+        if self.complete or database is None:
+            return
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._publish(database, url))
+        # A cancelled first request must not cancel publication or release its slot.
+        await asyncio.shield(self.task)
+
+    async def _publish(self, database: Path, url: str) -> None:
+        state = self.app.state
+        try:
+            running_provider = getattr(state, "runtime_provider", None)
+            if running_provider is None:
+                await asyncio.to_thread(publish_address, database, url)
+            else:
+                if self.recorded_url is None:
+                    status = RuntimeStatus(ok=True, state="running", url=url, manager=state.runtime_manager,
+                                           provider=running_provider, created_at=state.runtime_created_at)
+                    self.previous_port = await asyncio.to_thread(registry.publish_ready, database, status)
+                    self.recorded_url = url
+                await asyncio.to_thread(registry.publish_legacy_port, database, self.recorded_url, self.previous_port)
+                await asyncio.to_thread(registry.publish_legacy_pid)
+                self.published_legacy_pid = True
+        except (OSError, ValueError, ServiceRecordUnreadable, registry.RuntimeConflict) as exc:
+            logger.warning("Service address %s not fully recorded for %s: %s", url, database, exc)
+        else:
+            self.complete = True
+
+    async def close(self) -> None:
+        """Finish pending writes before the service releases the database lock."""
+        if self.task is not None:
+            await self.task
+        if self.published_legacy_pid:
+            try:
+                await asyncio.to_thread(registry.clear_legacy_pid)
+            except (OSError, registry.RuntimeConflict) as exc:
+                logger.warning("Could not clear the legacy API PID: %s", exc)
+
+
+def _publication(app: FastAPI) -> _RuntimePublication:
+    publication = getattr(app.state, "runtime_publication", None)
+    if publication is None:
+        publication = app.state.runtime_publication = _RuntimePublication(app)
+    return publication
+
+
+class _AddressPublisher:
+    """For a hand-started server, the first real loopback connection proves its address."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and (url := _service_url(scope.get("server"))):
+            await _publication(scope["app"]).publish(url)
+        await self.app(scope, receive, send)
+
+
+def _service_url(server: tuple | None) -> str | None:
+    """The URL of the loopback TCP listener a request arrived at (its scope's server);
+    None for anything else."""
+    host, port = server if server and len(server) == 2 else (None, None)
+    if type(port) is not int or not 0 < port < 65536 or not is_loopback_host(host):
+        return None
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Observe lifecycle boundaries without changing dependency ownership."""
+async def lifespan(app: FastAPI) -> AsyncGenerator[dict[str, Callable[[], Awaitable[None]]], None]:
+    """Serve as the database's only API process and observe lifecycle boundaries.
+
+    The service lock is the first step and is held until the process exits; a second
+    API process of the database ends here, having written nothing to it.
+    """
     startup_process = capture_process_snapshot()
-    with observe_signals(startup_process):
+    app.state.runtime_created_at = startup_process.get("start_time")
+    publication = _publication(app)
+    app.state.publish_runtime_address = publication.ready
+    selected = getattr(app.state, "data_dir", None) or resolve_data_dir()
+    with bind_api_data_dir(selected), observe_signals(startup_process):
         phase = "startup"
         # Which Dashboard build this process serves (pick_dashboard_dist): the
         # startup record is where a stale interface can be traced back to.
         record_lifecycle_event("api.startup.begin", startup_process=startup_process,
                                dashboard_dist=getattr(app.state, "dashboard_dist", ""))
         try:
-            async with _application_lifespan(app):
-                record_lifecycle_event("api.startup.complete", startup_process=startup_process)
-                phase = "running"
-                yield
-                phase = "shutdown"
-                record_lifecycle_event("api.shutdown.begin", startup_process=startup_process)
+            with _sole_service(app) as database:
+                if database is not None:  # from here until this process exits, it is the database's service
+                    record_lifecycle_event("api.service_lock.acquired", database=str(database),
+                                           startup_process=startup_process)
+                async with source_snapshot.serving("api"), _application_lifespan(app):
+                    record_lifecycle_event("api.startup.complete", startup_process=startup_process)
+                    phase = "running"
+                    try:
+                        yield {"publish_runtime_address": publication.ready}
+                    finally:
+                        await publication.close()
+                        app.state.runtime_publication = None
+                    phase = "shutdown"
+                    record_lifecycle_event("api.shutdown.begin", startup_process=startup_process)
             record_lifecycle_event("api.shutdown.complete", startup_process=startup_process)
         except BaseException as exc:
+            if isinstance(exc, (ServiceRefused, SchemaTooNew)):
+                logger.error("%s", exc)
             record_lifecycle_event(
                 "api.lifecycle.failed", phase=phase, exception_type=type(exc).__name__,
                 startup_process=startup_process,
             )
             raise
+
+
+@asynccontextmanager
+async def _background_work(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Work the API runs beside its requests, stopped first when it shuts down.
+
+    The price catalog refresh goes first: its download child is killed and reaped
+    at once (pricing_refresh.stop_refresh), outside the exit-write budget the
+    account monitor's stop uses.
+    """
+    async with account_monitor_lifespan(app, default_db_url()):
+        try:
+            yield
+        finally:
+            await stop_price_refresh()
 
 
 @asynccontextmanager
@@ -140,14 +340,14 @@ async def _application_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         async with mcp_app.lifespan(mcp_app):
             await init_dependencies(app)
             try:
-                async with account_monitor_lifespan(app, default_db_url()):
+                async with _background_work(app):
                     yield
             finally:
                 await cleanup_dependencies()
     else:
         await init_dependencies(app)
         try:
-            async with account_monitor_lifespan(app, default_db_url()):
+            async with _background_work(app):
                 yield
         finally:
             await cleanup_dependencies()
@@ -172,6 +372,10 @@ def create_app() -> FastAPI:
     if app.state.data_dir.mode == "env":
         # An explicit AITEAM_DATA_DIR (tests, tools) may be created (§5.2).
         app.state.data_dir.path.mkdir(parents=True, exist_ok=True)
+    app.state.runtime_provider = provider.current()
+    app.state.runtime_manager = "external"
+    app.state.runtime_created_at = None  # captured once the real lifespan starts
+    app.state.publish_runtime_address = _publication(app).ready
     logger.info("OS data directory: %s (%s)", app.state.data_dir.path, app.state.data_dir.mode)
 
     # Debug file logging
@@ -187,8 +391,8 @@ def create_app() -> FastAPI:
     app.add_middleware(EdgeSyncMiddleware)
 
     # L1 input guardrails. 后加的中间件包在外层：实际顺序是
-    # Diagnostics -> CORS -> SQLite -> Ledger -> CcConfigScope -> Guardrail -> EdgeSync，
-    # 扫描发生在 DB 限流放行之后、路由之前。
+    # Diagnostics -> LocalBoundary -> CORS -> AddressPublisher -> Contract -> SQLite -> Ledger
+    # -> CcConfigScope -> Guardrail -> EdgeSync，扫描发生在 DB 限流放行之后、路由之前。
     from aiteam.api.middleware import InputGuardrailMiddleware, SQLiteConcurrencyMiddleware
 
     app.add_middleware(InputGuardrailMiddleware)
@@ -208,19 +412,29 @@ def create_app() -> FastAPI:
     # SQLite concurrency throttling (must be added BEFORE CORS)
     app.add_middleware(SQLiteConcurrencyMiddleware, max_concurrent=5, queue_timeout=30.0)
 
-    # CORS middleware
+    # The interface contract: a client of a generation this service does not serve is
+    # refused before it queues for a database slot (aiteam.api.contract).
+    from aiteam.api.contract import ContractMiddleware
+
+    app.add_middleware(ContractMiddleware)
+
+    # A manual server can publish where it answers after the boundary and CORS.
+    app.add_middleware(_AddressPublisher)
+
+    # CORS: loopback Dashboard dev servers, the pattern the boundary's Origin rule uses.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://localhost:5173",  # Historical Dashboard dev port.
-            "http://localhost:5174",  # Current Vite dev server.
-        ],
+        allow_origin_regex=DEV_ORIGIN_PATTERN,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    # A Host that is not this machine, or a foreign browser Origin on a write or WebSocket
+    # handshake, is refused before any business layer runs (aiteam.api.local_boundary).
+    app.add_middleware(LocalBoundaryMiddleware, extra_hosts=configured_hosts())
+
+    # Outermost: the request observer sees refused requests too.
     from aiteam.api.request_diagnostics import RequestDiagnosticsMiddleware
 
     app.add_middleware(RequestDiagnosticsMiddleware)

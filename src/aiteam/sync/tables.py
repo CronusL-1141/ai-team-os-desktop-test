@@ -23,6 +23,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sqlalchemy import Table
 
+# Both ledgers are measured on the session's node. File imports stay local.
+USAGE_LEDGER_TABLES = frozenset({"usage_time_buckets", "pricing_usage_buckets"})
+IMPORT_PREFIX = "import:"
+IMPORT_GLOB = IMPORT_PREFIX + "*"
+
 SESSION_TABLES = frozenset({
     "events",
     "agent_activities",
@@ -45,9 +50,7 @@ SESSION_TABLES = frozenset({
     "feedback_submissions",
     # Dispatches, wakes and handbacks of this node's sessions, append-only.
     "agent_dispatches",
-    # The time-bucketed usage ledger: written by the node that measured the session
-    # (its transcripts, its Codex journal), never projected again on the center.
-    "usage_time_buckets",
+    *USAGE_LEDGER_TABLES,
 })
 
 SHARED_TABLES = frozenset({
@@ -104,12 +107,32 @@ LOCAL_TABLES: dict[str, str] = {
     "notice_deliveries": "deliveries of this machine's notices, claimed per session",
     "account_usage_monitors": "the sampling lease and fence of this machine's monitor",
     "account_usage_request_dedupe": "dedupe of this machine's requests",
-    "account_plan_summaries": "derived cache, rebuilt from the snapshots on each node",
-    "account_plan_cycle_requests": "derived cache, rebuilt from the snapshots on each node",
+    "account_plan_summaries": "derived cache of an earlier version, no longer read",
+    "account_plan_cycle_requests": "derived cache of an earlier version, no longer read",
     "codex_usage_source_cursors": "read positions in this machine's files",
+    "codex_usage_charges": "what this machine's own usage facts count for and cost; "
+                           "a node only prices its own facts",
+    "pricing_catalog_periods": "which price catalogs this machine's installation used, and from when",
     "usage_projection_cursors": "positions in this database's own numbering of usage facts",
+    "usage_imports": "offline files installed on this computer and its own project assignments",
+    "usage_source_aliases": "identities skipped by this center, needed to recognize usage in a later batch",
     "asset_root_state": "the comparison list of this machine's config folders (size, mtime, last stored hash)",
     "asset_restore_plans": "restores of this machine's config folders, written and run by this node",
+    "channel_session_identities": "this machine's sessions and what they declared; presence is judged "
+                                  "from this machine's processes, and read watermarks (shared) stay keyed by name",
+    "channel_session_names": "which of this machine's sessions holds which channel name; holders are "
+                             "judged by presence on this machine",
+    "channel_session_tasks": "task responsibilities declared by this machine's sessions, "
+                             "whose presence is judged here",
+    "channel_identity_declarations": "channel_identity calls of this machine's sessions and their outcomes, "
+                                     "kept for the sessions' own confirmations",
+    "cc_session_config_dirs": "the Claude Code config folder each of this machine's sessions reported: "
+                              "a path on this machine, read only here",
+    "channel_wake_bindings": "what this machine's sessions did on each channel (sent, read, waiting), "
+                             "observed from this machine's hooks to address wake pushes here",
+    "channel_wake_deliveries": "wake pushes to this machine's sessions and why the rest were skipped: "
+                               "pushes run on a standalone node only, into this machine's processes",
+    "session_launches": "this machine's window requests, with local paths, session ids and first prompts",
 }
 
 DEAD_TABLES: dict[str, str] = {
@@ -155,6 +178,12 @@ SESSION_RENUMBERED: dict[str, tuple[str, str]] = {
 LOCAL_COLUMNS: dict[str, frozenset[str]] = {
     "memories": frozenset({"accessed_at"}),
 }
+
+# Session tables a deletion never empties on the center: the ledger of the retired
+# scheduled wakes and fleet dispatches. Nothing writes or prunes it any more; a
+# deletion can only come from an edge still on an older version, and the runs it
+# records cannot be measured again.
+KEPT_ON_DELETE = frozenset({"wake_sessions"})
 
 # Shared tables whose rows two nodes may both edit, merged field by field: each
 # field written on the center gets a clock, so a write replayed later is ordered

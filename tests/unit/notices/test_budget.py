@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import timedelta
 
 from aiteam.clock import utc_now
-from aiteam.services.notices import delivery, ledger
+from aiteam.services.notices import delivery, install_scope, ledger
+from aiteam.services.notices.detectors import Finding
 
 from .conftest import StubDetector, finding, request
 
@@ -46,6 +47,12 @@ async def test_session_start_budget_is_shared_by_all_sources(repo):
     assert compact.user_text == "" and compact.delivery_ids == []
 
 
+def _host_contract() -> Finding:
+    catalog_id = "host_version_mismatch"
+    prefix = install_scope.key_prefix(catalog_id, "cc")
+    return Finding(catalog_id, f"{prefix}service:3:2", {"mine": "3", "other": "2"}, variant="service", host="cc")
+
+
 def _many(prefix_count=8):
     return StubDetector("many", ["decisions_pending", "api_version_stale", "installed_copy_stale",
                                  "host_version_mismatch"], [
@@ -53,7 +60,7 @@ def _many(prefix_count=8):
         finding("api_version_stale", "1:2", old="v1", ver="v2"),
         finding("installed_copy_stale", "cc:1", n=1),
         finding("installed_copy_stale", "cc:2", n=1),
-        finding("host_version_mismatch", "a:b", mine="v1", other="v2"),
+        _host_contract(),
     ], timing=("session_start", "prompt"))
 
 
@@ -99,12 +106,13 @@ async def test_other_events_get_zero_lines(repo):
 
 async def test_one_output_never_carries_more_than_two_item_lines(repo):
     """At a prompt the event budget is 3, so the per-output cap of 2 is what binds."""
-    stub = StubDetector("p", ["decisions_pending", "api_version_stale", "channel_mention"], [
+    stub = StubDetector("p", ["decisions_pending", "api_version_stale"], [
         finding("decisions_pending", "d1", n=1, title="a"),
         finding("api_version_stale", "1:2", old="v1", ver="v2"),
-        finding("channel_mention", "r:p:t", sender="s", channel="c", n=1, details="d"),
+        finding("api_version_stale", "3:4", old="v3", ver="v4"),
     ], timing=("prompt",))
-    response = await ledger.pending(repo, request(event="UserPromptSubmit"), registry=[stub])
+    prompt = request(event="UserPromptSubmit")
+    response = await ledger.pending(repo, prompt, registry=[stub])
     lines = _lines(response)
     assert len(response.delivery_ids) == 2 and len(lines) == 3
     assert "1 more item is pending" in lines[-1]
@@ -114,7 +122,7 @@ def _spend_the_session_budget():
     """Four start-only action items and one prompt item: 2 + 2 + 1 = 5 lines."""
     start = StubDetector("s", ["installed_copy_stale", "host_version_mismatch"], [
         finding("installed_copy_stale", "cc:aaaa", n=3), finding("installed_copy_stale", "cc:bbbb", n=2),
-        finding("host_version_mismatch", "a:b", mine="v1", other="v2"), finding("installed_copy_stale", "cc:cccc", n=1),
+        _host_contract(), finding("installed_copy_stale", "cc:cccc", n=1),
     ], timing=("session_start",))
     version = StubDetector("v", ["api_version_stale"], [finding("api_version_stale", "1:2", old="v1", ver="v2")],
                            timing=("prompt",))
@@ -128,9 +136,9 @@ def _mention(stamp: str, sender: str = "bob"):
     from aiteam.services.notices.detectors import Finding
 
     return StubDetector("c", ["channel_mention"], [Finding(
-        catalog_id="channel_mention", key=f"channel_mention:leader-cc:p1:{stamp}", project_id="p1",
+        catalog_id="channel_mention", key=f"channel_mention_legacy:leader-cc:p1:{stamp}", project_id="p1",
         params={"sender": sender, "channel": "global", "n": 2, "details": details})],
-        timing=("prompt",), prefixes=("channel_mention:leader-cc:p1:",), project_id="p1")
+        timing=("prompt",), prefixes=("channel_mention_legacy:leader-cc:p1:",), project_id="p1")
 
 
 def _prompt(emitted):

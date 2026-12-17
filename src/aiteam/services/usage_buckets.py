@@ -6,26 +6,24 @@ Claude Code, the transcript parser that tallies while it sums).
 * :func:`as_buckets` validates plain bucket rows (aiteam.usage_tally.BucketRow, the
   form they cross a process boundary in) into the shared type.
 * :func:`codex_window_buckets` applies the usage journal's counting rules to the
-  response records of one bucket window: a response counts once, by its earliest
-  recorded occurrence; a copy under another owner thread (a fork's replayed history)
-  never counts, nor does a child's record that cannot be told apart from replay
-  (codex_usage_rules, shared with the plan prediction). Unlike the prediction,
-  every provider counts: this is usage, not a price.
+  response records of one bucket window: a response counts once, by the record
+  codex_usage_rules.counted_records picks, as its amount does. Every provider
+  counts: this is usage, not a price.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
 from aiteam.services.codex_local_usage import usage_layers
-from aiteam.services.codex_usage_rules import inherited_copy, ledger_usage, unanchored_child
-from aiteam.types import TOKEN_LAYERS, CodexUsageObservation, UsageBucket
-from aiteam.usage_tally import BucketRow, BucketTally, Layers, bucket_of
+from aiteam.services.codex_usage_rules import ledger_usage, owner_thread
+from aiteam.types import TOKEN_LAYERS, CodexUsageObservation, PricingClaudeBucket, UsageBucket
+from aiteam.usage_tally import BucketKey, BucketRow, BucketTally, Layers, PricedBucketRow, bucket_of
 
 
-def as_buckets(rows: Iterable[BucketRow]) -> list[UsageBucket]:
+def as_buckets(rows: Iterable[BucketRow | PricedBucketRow]) -> list[UsageBucket]:
     """Plain bucket rows as validated buckets (raises ValidationError on a malformed row)."""
     return [
         UsageBucket(
@@ -36,30 +34,31 @@ def as_buckets(rows: Iterable[BucketRow]) -> list[UsageBucket]:
     ]
 
 
+def as_claude_buckets(
+    rows: Iterable[BucketRow | PricedBucketRow],
+) -> tuple[list[UsageBucket], dict[BucketKey, PricingClaudeBucket]]:
+    """Validate the two ledgers together, including rows received from the measurement child."""
+    facts = list(rows)
+    buckets = as_buckets(facts)
+    prices = {}
+    for row, bucket in zip(facts, buckets, strict=True):
+        if len(row) == 8:  # A measurement made before prices were available.
+            continue
+        amount, priced = row[8:]
+        price = PricingClaudeBucket(amount_pico_usd=amount, priced_requests=priced)
+        key = (bucket.bucket_epoch, bucket.model, bucket.service_tier)
+        if key in prices or price.priced_requests > bucket.requests:
+            raise ValueError("inconsistent Claude usage and price rows")
+        prices[key] = price
+    return buckets, prices
+
+
 @dataclass
 class CodexWindow:
     """What one window's response records give: buckets by owner thread, and what was left out."""
 
     buckets: dict[str, list[UsageBucket]] = field(default_factory=dict)
     skipped: Counter[str] = field(default_factory=Counter)
-
-
-def codex_counted_occurrences(
-    occurrences: Iterable[tuple[int, CodexUsageObservation]], ledger_sessions: set[str],
-) -> dict[str, int]:
-    """Response id -> recording position (seq) of the occurrence that counts.
-
-    The earliest recorded occurrence that is neither an inherited copy nor an
-    unanchored child record. ``occurrences`` are response records from anywhere in
-    the journal; ``ledger_sessions`` the threads with at least one response record.
-    """
-    counted: dict[str, int] = {}
-    for seq, value in occurrences:
-        if value.response_id is None or inherited_copy(value) or unanchored_child(value, ledger_sessions):
-            continue
-        if seq < counted.get(value.response_id, seq + 1):
-            counted[value.response_id] = seq
-    return counted
 
 
 def codex_layers(value: CodexUsageObservation) -> Layers | None:
@@ -74,12 +73,11 @@ def codex_layers(value: CodexUsageObservation) -> Layers | None:
 
 
 def codex_window_buckets(
-    facts: Iterable[tuple[int, CodexUsageObservation]], counted: dict[str, int],
+    facts: Iterable[tuple[int, CodexUsageObservation]], counted: Collection[int],
 ) -> CodexWindow:
-    """Tally response records (``(seq, fact)``) by owner thread; ``counted`` from :func:`codex_counted_occurrences`.
+    """Tally response records (``(seq, fact)``) by owner thread; ``counted``: the seqs of those that count.
 
-    A record counts when it is the counted occurrence of its response, has a time and
-    valid counters, and names its owner thread (the session, else the thread).
+    Such a record is tallied when it has a time, valid counters and an owner thread.
     """
     window = CodexWindow()
     tallies: dict[str, BucketTally] = {}
@@ -91,22 +89,22 @@ def codex_window_buckets(
         if layers is None:
             window.skipped[reason or "invalid_usage"] += 1
             continue
-        owner = value.session_id or value.thread_id or ""
+        owner = owner_thread(value) or ""
         key = (bucket_of(value.occurred_at), value.model or "", value.service_tier or "")  # type: ignore[arg-type]
         tallies.setdefault(owner, BucketTally()).count(key, layers)
     window.buckets = {owner: as_buckets(tally.rows()) for owner, tally in tallies.items()}
     return window
 
 
-def _skip_reason(seq: int, value: CodexUsageObservation, counted: dict[str, int]) -> str:
+def _skip_reason(seq: int, value: CodexUsageObservation, counted: Collection[int]) -> str:
     if value.response_id is None:
         return "missing_response_id"
     if value.occurred_at is None:
         return "missing_time"
-    if counted.get(value.response_id) != seq:
+    if seq not in counted:
         # An inherited copy, an unanchored child record, or a later copy of a
         # response already counted.
         return "not_counted_occurrence"
-    if not (value.session_id or value.thread_id):
+    if not owner_thread(value):
         return "missing_owner"
     return ""

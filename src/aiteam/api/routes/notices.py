@@ -7,6 +7,7 @@ All handlers are async and keep file IO in worker threads.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import timedelta
 from typing import Any, Literal
@@ -14,9 +15,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from aiteam.api import cc_config_scope
-from aiteam.api.deps import get_repository
+from aiteam.api import cc_config_scope, launch_arrivals
+from aiteam.api.deps import get_hook_translator, get_repository
 from aiteam.api.language import resolve_language
+from aiteam.api.wake_push.observer import TURN_EVENT, observe_turn, skip_acknowledged_input
 from aiteam.clock import utc_now
 from aiteam.services.notices import ledger
 from aiteam.services.notices.catalog import CATALOG, DESIGN_NUMBER, KIND_RANK, SEVERITY_RANK, render_entry
@@ -25,6 +27,7 @@ from aiteam.services.notices.detectors.decisions import expire_stale, in_scope, 
 from aiteam.services.notices.detectors.registration import dismiss_dir
 from aiteam.services.notices.waiting import BRIEFING_AGGREGATES, OPEN_STATUSES, WAITING_IDS, list_waiting
 from aiteam.storage.repository import StorageRepository
+from aiteam.storage.wake_push import CodexHint
 from aiteam.surrogates import replace_lone_surrogates
 from aiteam.types import (
     LeaderBriefing,
@@ -128,6 +131,34 @@ async def _language(language: str | None) -> str:
     return (await resolve_language(host="system"))["effective"]
 
 
+def _codex_intake_note(language: str, hint: CodexHint) -> str:
+    channel, wake_id, count, reader, project_id = hint
+    read = f"channel_read(channel={json.dumps(channel)}, wake_id={json.dumps(wake_id)}, limit=200)"
+    name = json.dumps(reader) if reader else "<current_session_name>"
+    ack = (f"channel_read_ack(channel=<channel>, reader={name}, project_id={json.dumps(project_id)}, "
+           "last_read_at=<created_at>)")
+    if language == "zh":
+        summary = f"本次唤醒有 {count} 条未读点名。"
+        if count == 0:
+            return summary
+        return (
+            f"{summary} 用 {read} 读取。若返回条数累计少于 total，保留起始频道和 wake_id，"
+            "把累计条数传给 wake_offset 继续读取。"
+            f"翻完后每个实际返回的频道只调用一次 {ack}。"
+            "确认前补读本项目、本频道更早或同一时刻的未读，时间填本频道实读最后一条的 created_at。"
+        )
+    noun = "mention" if count == 1 else "mentions"
+    summary = f"This wake has {count} unread {noun}."
+    if count == 0:
+        return summary
+    return (
+        f"{summary} Read with {read}. If the running row count is less than total, keep the starting channel "
+        "and wake_id and pass that count as wake_offset to continue. "
+        f"After reading all pages, call {ack} once per returned channel. Read earlier or tied unread messages "
+        "in this project and channel first. Use the created_at of the last message actually read in that channel."
+    )
+
+
 @router.post("/pending", response_model=PendingResponse)
 async def pending_notices(
     body: PendingRequest,
@@ -140,12 +171,38 @@ async def pending_notices(
     then claims at most the budgeted number of notices atomically. The detectors
     look at the config folder the session reports in its facts (cc_config_scope).
     """
-    folder = cc_config_scope.session_folder(
+    folder = await cc_config_scope.session_folder(
         body.session_id, cc_config_scope.accept(body.facts.config_dir),
         cc_config_scope.folder_of_transcript(body.transcript_path),
     )
+    if (body.host == "codex" and body.codex_launch and body.event in launch_arrivals.EVENTS
+            and launch_arrivals.might_be_pending(repo)):
+        get_hook_translator().schedule_codex_launch_prompt(
+            session_id=body.session_id, cwd=body.cwd, metadata=body.codex_launch, at=utc_now(),
+        )
+    # The first prompt can also be carrying an outstanding SessionStart notice.
+    wake_id = body.codex_wake_id if body.host == "codex" and body.event in {TURN_EVENT, "SessionStart"} else ""
+    project_id = ""
+    if wake_id:
+        project_id, _ = await registration.resolve_project_id(repo, body.cwd)
+        if project_id and body.project_id and body.project_id != project_id:
+            wake_id = ""
+        project_id = project_id or body.project_id
+        if wake_id and body.codex_wake_proof and await skip_acknowledged_input(
+            repo, project_id, body.session_id, wake_id, body.codex_wake_proof,
+        ):
+            return PendingResponse(project_id=project_id, codex_skip_wake_id=wake_id)
+    intake = None
+    if body.event == TURN_EVENT or wake_id:
+        intake = await observe_turn(
+            repo, body.host, body.session_id, utc_now(), codex_wake_id=wake_id, codex_project_id=project_id,
+        )
     with cc_config_scope.bound(folder):
-        return await ledger.pending(repo, body)
+        response = await ledger.pending(repo, body)
+    if intake is not None:
+        note = _codex_intake_note(response.language, intake)
+        response.model_text = "\n\n".join(filter(None, (response.model_text, note)))
+    return response
 
 
 @router.get("")
@@ -280,8 +337,6 @@ async def record_consent(
     Same record shape and import as the hooks' local record file, so a write
     reported here and later again from that file lands once.
     """
-    import json
-
     # Sent by a hook script as well as by the MCP tool: replaced, not refused
     # (see aiteam.types.SurrogateTolerantBody; this body has no model to carry it).
     body = replace_lone_surrogates(body)

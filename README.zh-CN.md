@@ -24,7 +24,7 @@ AI Team OS 是 **Claude Code 与 Codex 共享的工作底座**。任务、项目
 [![MCP](https://img.shields.io/badge/MCP-Protocol-orange)](https://modelcontextprotocol.io)
 [![Stars](https://img.shields.io/github/stars/CronusL-1141/AI-company?style=flat)](https://github.com/CronusL-1141/AI-company)
 
-**126** 个 MCP 工具 · **275** 个 REST 端点 · **26** 个 Dashboard 页面 · **8** 个 Agent 模板 · **42** 个生态研究工具 · **38** 项红线机检不变量
+**127** 个 MCP 工具 · **288** 个 REST 端点 · **27** 个 Dashboard 页面 · **8** 个 Agent 模板 · **42** 个生态研究工具 · **44** 项红线机检不变量
 
 ---
 
@@ -38,7 +38,7 @@ AI Team OS 是 **Claude Code 与 Codex 共享的工作底座**。任务、项目
 
 - **任务与交接**：归属、进展 memo、阻塞和完成记录留在项目任务墙上。
 - **项目记忆与报告**：检索已有决策和证据，不必每次从头重建上下文。
-- **团队通讯**：跨宿主收发项目内消息，显式区分读者身份与已读确认。
+- **团队通讯**支持按当前会话名跨宿主点名，以及在项目收件箱读信和确认已读。
 - **工作可见性**：在同一个 Dashboard 中查看 Leader、成员、工具活动与项目汇总。
 
 OS 记录并呈现工作，所选宿主运行 Agent，由你决定它们获准做什么。
@@ -67,8 +67,9 @@ Claude Code 已安装的 Hook 可自动提供启动简报和方向层上下文�
 - **每个根会话一位 Leader**：当前实现将已登记会话与 Claude 文件观测合并，明确标为 `Claude Leader` 或 `Codex Leader`。Codex 原生子线程进入父队，不另立 Leader。
 - **当前工作与历史**：新鲜 `busy` 证据驱动当前名单；等待、关闭和陈旧记录作为历史保留。来源或模型未观测到时保持未知。
 - **项目与 Worktree 可见性**：交接或续接前查看当前任务、已观测上下文以及未提交的工作。
-- **跨宿主消息**：用 `channel_send`、`channel_read` 和 `channel_wait` 显式通讯。等待中的调用可以返回新消息，但不会重启已结束的 Codex 回合。
-- **Claude Code 扩展**：既有 fleet 路径可恢复 Claude 会话执行一个回合，已安装 CC Hook 在压缩后重新注入会话简报，并支持会话注册表观测与后台任务可见性。这些执行和注入路径不是 Codex 功能。
+- **跨宿主消息**：用 `channel_send` 和 `channel_read` 收发消息。
+- **按需拉起会话**。在已登记项目内运行 `aiteam launch codex --prompt "请概括这个项目"`，或从项目页、任务详情打开新会话。macOS 优先用 Orca，其次用系统终端。Linux 返回一行手动启动命令。设置页可查看首句、发起来源、开窗和报到状态。
+- **Claude Code 扩展**：已安装 CC Hook 在压缩后重新注入会话简报，并支持会话注册表观测与后台任务可见性。这些注入路径不是 Codex 功能。
 
 ### 2. 记忆系统 v2：共享方向与任务历史
 
@@ -167,8 +168,7 @@ OS 将已记录事实与推断、缺失信息分开：
 - **8 个 Agent 模板**，按工作形态划分：builder、reviewer、researcher、architect，加上会议主持、两个辩论角色和通用团队成员。项目在模板的槽位里填自己的规则，`aiteam agents compose` 合成项目级版本。Claude Code 将其安装为原生模板；Codex 适配器把 builder、reviewer、researcher、architect 装成 Codex 角色。
 - **部门分组管理**——工程部/测试部/研究部，支持跨部门协作
 - **Channel 通讯系统**：`team:` / `project:` / `global` 三种频道 + `@mention` 支持
-- **跨宿主消息**：发信、读信和标记已读使用共享信道及不同的读者身份。Claude Code 与 Codex CLI/Desktop 均有开口时未读提示的实测记录；Codex 提示使用结构化 `additionalContext`，不是 Hook 的纯文本 stdout。
-- **显式等待**：`channel_wait` 保持一次调用等待，用 `delivery_source` 区分初始补读、事件触发读取和到期末次读取。它与已读确认、Claude Code 可选的会话 watcher 分开，不会在回合结束后唤醒空闲 Codex 会话。
+- **跨宿主消息**为每个会话提供一个当前名字和一个项目收件箱。Claude Code 与 Codex CLI/Desktop 均有开口时未读提示的实测记录。Codex 通过结构化 `additionalContext` 提供提示。
 - **辩论模式**：4 轮结构化辩论（Advocate→Critic→Response→Judge）+ `debate_start` / `debate_code_review`
 
 ### 12. 完全透明
@@ -179,11 +179,14 @@ OS 将已记录事实与推断、缺失信息分开：
 - **活动追踪**：展示已观测 Agent 状态、当前工作和保留历史，证据缺失时明确显示未知
 - **What-If 分析器**：提交前对比多个方案，支持路径模拟和推荐
 
+Dashboard 用 `GET /api/teams/dashboard/summary` 读取团队计数和卡片数据，用 `GET /api/teams/dashboard/live-agents` 读取活跃团队的成员。两个入口都接受 `origin` 选择节点，传入 `origin=` 则只查未记录节点的团队。Agent Live 还接受 `project_id` 筛选团队。
+
 ### 13. 安全与行为强制
 
 OS 检查补充宿主的原生审批与隔离控制。须安装并审阅对应宿主的 Hook，不假定一端的规则会保护另一端：
 
 - **Guardrails L1**：7 种危险模式检测 + PII 警告 + `InputGuardrailMiddleware`
+- **本地 API 边界**：REST API 没有账号体系，所以只监听 `127.0.0.1`，`aiteam up` 也一样。它只应答指向本机的 Host（`localhost` 与回环地址），挡住 DNS 重绑定。浏览器标为 `Sec-Fetch-Site: cross-site` 的请求不分方法一律拒绝，别的网站也就触发不了会写数据的读接口；不发这个头的旧浏览器，写请求与 WebSocket 握手的 `Origin` 若既不是 API 自己提供的 Dashboard、也不是本机回环上的开发服务器，同样拒绝。Hook、MCP 与脚本两个头都不带，不受影响。要给别的机器用，运行 `aiteam up --host 0.0.0.0`；其他地址一律拒绝，`::` 也是（它只监听 IPv6），因为本机的 hook 与 MCP 固定经 `127.0.0.1` 连 API。启动时会提示：能连到本机的人都能读写；另外接受的 Host 用 `--allow-host <名字>` 或 `AITEAM_ALLOWED_HOSTS` 逐个写明
 - **Claude Code 派工提醒**：CC 专属 Hook 在派出带名字或团队的 Agent 时核对任务墙，在每个会话首次调用 Workflow 时提醒总任务上墙、运行产出回写 OS；不校验 model 等派工字段
 - **删除根目录或家目录**：交给 Claude Code 原生的危险删除保护
 - **四层防线规则体系**：37 条规则，覆盖工作流、委派、会话和安全层
@@ -206,7 +209,7 @@ OS 不要求另购一套托管模型服务：
 ### 更多能力（旧时代与次要功能 · 仍在运行，按需可查）
 
 - **失败分析（已冻结）**：`failure_analysis`、`diagnose_task_failure`、`prompt_effectiveness` 仍可调用，但已冻结，不再开发。
-- **AWARE 循环记忆 · `find_skill` 三层发现（技能 + 集成配方）· Prompt Registry**：详见下方工具全表。调度器与 loop 状态机已退役，改用 CC 原生 `Cron*` 与按需工具（CC 非常驻原则）；仅 `wake_agent` 一类排期保留给 fleet 唤醒子系统。
+- **AWARE 循环记忆 · `find_skill` 三层发现（技能 + 集成配方）· Prompt Registry**：详见下方工具全表。调度器（含最后保留的 `wake_agent` 排期）、loop 状态机与 `fleet_dispatch` 已退役，改用 CC 原生 `Cron*` 与按需工具（CC 非常驻原则）。
 
 ---
 
@@ -216,15 +219,38 @@ OS 不要求另购一套托管模型服务：
 
 ## 套餐可用量与 API 等值价格
 
-窗口内的 **重置统计起点** 按钮可主动以最新已保存采样替换统计锚点，跨 API 重启保持。它不会删除用量历史、改变监控设置或触发新采样；之后额度自然重置时仍正常进入新周期。
+窗口内的 **重置统计起点** 按钮可主动以最新已保存采样替换统计锚点，跨 API 重启保持。它不会删除用量历史、改变监控设置或触发新采样；下一个额度窗口从自己的开始处算起。
 
 独立、版本化的 OpenAI 价格目录，通过 `aiteam pricing` 和 `/api/pricing` 提供逐请求估值。包含已核实公开费率、精确别名、缓存读写及上下文/服务档位规则；补充价格后可以对原请求重新计算，不把缺价保留成零。结果带价格来源、内容摘要和请求覆盖情况，**不是订阅扣款**。参见[价格使用说明](src/aiteam/data/USAGE.pricing.md)与[价格来源](src/aiteam/data/README.pricing.md)。
 
-独立 Dashboard 页面 `/usage/accounts` 展示原生 **已使用百分比**与 **预计套餐可用量（美元）**，标记为 **本机样本估算**。已识别响应按实际模型、输入、缓存读写及输出用量套用已核实的 Standard API 费率；原生日志记录 `service_tier` 时，Fast/priority 按目录中的 Fast 费率计价（Standard 的 2 倍）。长上下文按每条请求包含缓存的完整输入判断，不按整个会话累计量判断。已知美元贡献从本周期锚点累计，与同周期额度变化比较；账号归属、逐请求价格来源与下述预测假设分开保存。这是本机工作负载的 API 等值样本，不是订阅实付、现金余额、跨设备全账号完整账或官方固定容量。不需要导入请求日志或接入真实账单。原有 Token 归因和 Claude 配置保持不变。参见[账号用量说明](src/aiteam/data/USAGE.account-usage.md)。
+独立 Dashboard 页面 `/usage/accounts` 展示原生 **已使用百分比**与 **预计套餐可用量（美元）**，标记为 **本机样本估算**。已识别响应按实际模型、输入、缓存读写及输出用量套用已核实的 Standard API 费率；原生日志记录 `service_tier` 时，Fast/priority 按目录中的 Fast 费率计价（Standard 的 2 倍）。每次请求按发生时使用的价格表计价一次，金额存下后不再变，之后调价只影响新的请求。长上下文按每条请求包含缓存的完整输入判断，不按整个会话累计量判断。金额与百分比始终取同一段时间，通常是整个额度窗口。几个账号的 Codex 目录链接到同一份会话记录时，按每次响应写明的额度窗口区分账号。这是本机工作负载的 API 等值样本，不是订阅实付、现金余额、跨设备全账号完整账或官方固定容量。不需要导入请求日志或接入真实账单。原有 Token 归因和 Claude 配置保持不变。参见[账号用量说明](src/aiteam/data/USAGE.account-usage.md)。
 
-本机 Codex 账号核验后默认开启预测，用户可设置 30 秒至 30 分钟的间隔或明确暂停，服务重启保留已保存选择。每次都对比本额度周期最早观测与最新观测：累计已知 API 等值美元除以累计已用百分点增量，再乘 100；只有账户已用百分比回落、确认额度已经重置时才换锚点，单独的 `resets_at` 时间变化不会创建新周期。缺失内容仅在预测公式中贡献 0，原始记录仍保留未知或不完整状态。1% 增量即可计算，Spark 消耗保持独立。这不是 AI 会话的 heartbeat，不启动模型回合。
+本机 Codex 账号核验后默认开启额度采样，用户可设置 30 秒至 30 分钟的间隔或明确暂停，服务重启保留已保存选择。估算用额度窗口开始以来的 API 等值美元，除以同期已用百分点，再乘 100。这段时间的会话记录全部读完才给出金额，没读完时卡片写明数据不完整、还差多少。对不上任何账号或同时对上多个账号的请求不并入金额，在旁边单列次数；没有价格的型号会点名。Spark 消耗保持独立。这不是 AI 会话的 heartbeat，不启动模型回合。
 
-用量自动保存独立于预测。API 生命周期内的记录器通过持久文件游标增量保存现存原生日志中的用量事件，包括缺模型和未知 provider 的记录；暂停预测或关闭页面不停止保存。完整行与游标同事务提交，半行和迟到记录可在后续补读。重启后可补扫仍存在的日志，但从未保存且已删除的历史、停机期间未测到的额度读数无法凭空恢复。只保存用量字段，不保存对话正文或凭据；保存记录不等于把它归到当前账号。参见[账号用量说明](src/aiteam/data/USAGE.account-usage.md)。
+用量自动保存独立于额度采样。API 生命周期内的记录器通过持久文件游标增量保存现存原生日志中的用量事件，包括缺模型和未知 provider 的记录，正在使用的会话先读、历史文件排在后面；暂停采样或关闭页面不停止保存。完整行与游标同事务提交，半行和迟到记录可在后续补读。重启后可补扫仍存在的日志，但从未保存且已删除的历史、停机期间未测到的额度读数无法凭空恢复。只保存用量字段，不保存对话正文或凭据；保存记录不等于把它归到当前账号。参见[账号用量说明](src/aiteam/data/USAGE.account-usage.md)。
+
+## Claude Code 用量折算
+
+「用量概览」按每次请求的型号、实际速度、完整输入和缓存写入时长计算 API 等值金额。经网关调用也按[官方价目](src/aiteam/data/README.claude-pricing.md)折算。缺少请求编号或计价依据时，保留用量，金额留空。已有用量不变时，调价不会改写历史金额。
+
+运行 `aiteam usage backfill` 预览可以补算的历史和仍无金额的次数。检查结果后，可用 `aiteam usage backfill --apply` 写入。如果账号目录改了名，命令会在本机已知的 Claude 配置目录中查找同名记录。只有四层用量和请求数都与已有格一致，才用找回的记录补金额。登记路径不变。找不到原始记录或内容不符时不补金额。
+
+## 合并多台电脑的用量
+
+在每台电脑的「用量概览」页（`/usage/overview`）导出这台电脑实测的全部历史。到接收端打开同一页，选择下载的 `.jsonl.gz` 文件导入。在「来自其他电脑」中可以改名、把未匹配的项目算到本机项目，或撤掉一台电脑的导入。中途停止后，重新导入同一文件即可。
+
+新版本首次启动建表后，以下命令不依赖服务在线。
+
+```sh
+aiteam usage export --output desk.jsonl.gz
+aiteam usage import desk.jsonl.gz --name 书房
+aiteam usage imports
+aiteam usage imports --remove 书房
+```
+
+文件含电脑名、项目名、宿主会话编号、型号、每 15 分钟的用量与原先入账的 API 等值金额，请妥善保管。型号里的本机路径会换成中性代号。缺少会话编号或无法确定来源电脑的请求会跳过并提示次数，退出多机同步后可能遇到这种情况。导入和同步来的记录不再转出。同一会话在同一个刻钟只计一次，本机实测和同步记录优先。导入不会改变套餐页的预计可用量。
+
+**回退到旧版本之前**，请保存文件并先撤掉导入的电脑。旧版无法区分导入行与本机实测行，升级回来后再重新导入。
 
 ## 用它开发这个项目
 
@@ -276,7 +302,7 @@ Codex native agents       -> Codex MCP / hook adapter /       |
 ### 五层技术架构
 
 ```
-Layer 5: Web Dashboard    — React 19 + TypeScript + Shadcn UI（26 个页面）
+Layer 5: Web Dashboard    — React 19 + TypeScript + Shadcn UI（27 个页面）
 Layer 4: CLI + REST API   — Typer + FastAPI
 Layer 3: Team Orchestrator — LangGraph StateGraph（可选 extra — 仅 CLI 图执行需要）
 Layer 2: Memory Manager   — 内置 SQLite 存储 + 纯 Python BM25 检索
@@ -287,7 +313,7 @@ Layer 1: Storage          — SQLite（WAL 日志）· PostgreSQL 支持在路�
 
 Claude Code 插件与 Codex 适配器通过独立的安装和授信面向同一个 OS 供数。Codex 适配器位于 `plugin/harness/codex/`，观测入口必须与匹配的 helper 模块一同安装。下方事件映射只描述 Claude Code 适配器。
 
-### Hook 系统（12 个脚本 / 16 个生命周期事件 - Claude Code 适配器）
+### Hook 系统（11 个脚本 / 16 个生命周期事件 - Claude Code 适配器）
 
 ```
 SessionStart     → auto_install.py, session_bootstrap.py, send_event.py
@@ -306,11 +332,9 @@ TaskCreated      → send_event.py                 - 记录 CC 任务创建（�
 TeammateIdle     → send_event.py                 - CC 自己的队友空闲信号，与 OS 存活判据并列记录（只观察，不改任何状态）
 UserPromptSubmit → context_tracker.py            - 上下文追踪
                  → channel_unread.py             - 信道未读徽章
-                 → turn_end_guard.py             - 标记用户在场（user-prompt 模式）
                  → agent_watermark.py user-prompt - 子 agent 交付报告时标上下文水位与复用建议
 SessionEnd       → send_event.py                 - 记录会话结束事件
 Stop             → send_event.py                 - 记录停止事件
-                 → turn_end_guard.py             - 有活在飞却没武装 watcher 时让本轮继续
 PermissionDenied → permission_denied_recovery.py - 权限拒绝自愈
 PreCompact       → pre_compact_save.py           - 记下正在压缩的是哪一代上下文（触发后仍可能取消）
 PostCompact      → send_event.py                 - 确认压缩真的发生了
@@ -322,6 +346,8 @@ WorktreeRemove   → send_event.py                 - 隔离工作区消失
 
 ## 选择安装路径
 
+**桌面候选版**自带 Python 和 Dashboard，可与浏览器、CLI 和 MCP 共用本机服务。发行页同时列出同版验收通过的五份安装包，才能作为正式桌面版使用。请查阅[桌面安装指南](desktop/install.zh-CN.md)。
+
 使用 Claude Code 的 AI 辅助安装时，告诉 Claude Code：
 > "Read https://github.com/CronusL-1141/AI-company/blob/master/INSTALL.md and follow the instructions to install AI Team OS"
 
@@ -329,7 +355,7 @@ Claude Code 可读取安装指南并引导完成它的插件配置。Codex 用�
 
 ---
 
-> **重要提示**：请将 AI Team OS 安装到系统 Python，而不是项目虚拟环境中。
+> **从源码、插件或 Codex 适配器安装时**，请使用系统 Python。
 > 如果安装在 venv 中，AI Team OS 将只在该特定项目中可用。
 > 如果当前已激活 venv，请先执行 `deactivate`，再进行安装。
 
@@ -381,9 +407,9 @@ cd AI-company
 # Step 2: Run the Claude Code installer (MCP + CC hooks + CC templates + API)
 python3 install.py
 
-# Step 3: 重启 Claude Code，一切自动激活
-# API 服务器在 MCP 加载时自动启动，无需手动操作
-# 验证：在 CC 中运行 /mcp 查看 ai-team-os 工具是否挂载
+# 重启 Claude Code 以加载 hook 和 MCP 注册
+# MCP 会连接共享 API，必要时按需启动
+# 在 Claude Code 中运行 /mcp 检查 ai-team-os 工具是否已挂载
 ```
 
 > **依赖说明**：`greenlet`（SQLAlchemy async 在 Apple Silicon 上必需）已默认内置。`LangGraph` 为可选 extra —— 仅 CLI 图执行路径需要：`pip install 'ai-team-os[langgraph]'`。
@@ -400,22 +426,40 @@ Codex 复用共享 OS 后端，使用独立适配器。按需 runtime 已在 mac
    python3 scripts/codex_adapter.py status
    ```
 
-   将 `8000` 换成实际端口。安装器写前备份，保留无关配置和 Hook，失败回滚，遵守 `CODEX_HOME`。新 Codex 连接会按需启动 API；关闭终端不会关闭 API。不安装开机服务或定时重启。
+   将 `8000` 换成实际端口。安装器写前备份，保留无关配置和 Hook，失败回滚，遵守 `CODEX_HOME`。新的 Codex 连接会复用兼容的 API，必要时按需启动。关闭终端后 API 继续运行。适配器不安装开机服务或定时重启。
 3. 重新加载 Codex，在 CLI/TUI 或 Desktop 的 Hook 设置中检查首次授信提示。MCP 连接成功与 Hook 获得授权是两个验收项。
-4. 更新仓库和依赖后，执行 `python3 scripts/codex_adapter.py update`，再执行 `status`。更新磁盘文件不会替换 API 已加载的代码。按报告的重启要求协调共享服务使用，只停止 runtime 明确拥有的 API，再重新连接 Codex；外部管理的 API 由其所有者重启。源码状态未知不能当成新版已生效。
+4. 更新仓库和依赖后，执行 `python3 scripts/codex_adapter.py update`，再执行 `status`。重开 Codex 会话，加载更新后的 hook 和 MCP 配置。Codex 连接助手会保留运行中的服务。若共享 API 仍需加载更新后的代码，见[共享 API 与更新](#共享-api-与更新)。
 5. 验证真实 MCP 工具调用，以及已安装 Hook 在 API 和 Dashboard 中的观测记录。复制文件、加载工具表单独都不能证明完整观测链。只改脚本通常保留授信；改变注册声明可能需要重新批准。
+
+普通 `install`、`update` 和 `upgrade` 会检查当前选择的 Codex 配置目录、已核实的在用目录和本源码树的安装登记。用 `--dry-run` 预览范围，或用 `--codex-home` 只处理一个独立目录。更新命令会列出还需要安装的新目录。
+
+多套 Codex 配置共用本机 API 时，接口不兼容和旧启动入口的提醒只发给受影响的配置。旧版 hook 无法报告当前目录时，仍可用安装器或主动检查查看问题。切换账号后，各账号分别记录已显示的修复指引。
+
+Orca 自己管理各账号的配置。更新默认 Codex 安装后，在 Orca 为该账号新开 Codex 窗口同步 Hook 注册。MCP 配置变动后重选账号或重启 Orca。目录未知或互相冲突时，点名消息留作未读，发送回执说明原因。仅能确认 daemon 加载了线程时，花名册显示暂不能确认。
+
+运行 `channel_who` 查看本项目的 Codex 窗口。用 `data.codex_windows.total` 看窗口数，`unknown_threads` 看其中有几个还不能确认当前线程。窗口列表会列出能确认的会话名、启动来源和配置目录。共享终端和 VS Code 的识别范围取决于宿主提供的信息，详见[窗口识别与点名](docs/codex-window-roster.md)。
+
+点名后，将发送回执里的 `wake_lookup` 参数传给 `channel_who` 复查。`queued` 表示已入队，`turn_started` 表示对应输入已进回合。超过 10 分钟还没有逐条回执会显示 `overdue`。默认只列在场会话，能确定查询者且有积压时另给本人摘要。加 `include_wakes=true` 查全项目积压，`include_history=true` 查历史身份，`include_unknown_windows=true` 展开未确认窗口。先核对窗口和 Hook 状态，避免重复发送。
 
 已使用 stdio MCP、只需更新 Hook 的用户，执行 `python3 scripts/codex_adapter.py update --hooks-only`。这会逐字节保留 MCP 配置；切换传输方式须另行明确迁移。
 
-Claude Code 配置、启动简报、模板与执行控制保持独立。本次不启用 HTTP/2，也不更改已有 Dashboard 端口。
+Claude Code 使用自己的配置、启动简报、模板与执行控制。Codex 通过配置的 API 地址连接 HTTP MCP。
+
+### 共享 API 与更新
+
+Claude Code、Codex 和桌面版可共用同一份 SQLite 数据库的 API。服务按库记录提供服务的代码及 Python 解释器。已登记的按需服务停止后，下次仍用原安装启动。不同安装的客户端在接口兼容时可以连接同一个服务。包版本不同本身不会触发服务替换。接口不兼容时，错误会指明应更新哪份安装。显式设置 `AITEAM_API_URL` 时只连接指定地址。
+
+- **源码安装**。在原安装使用的检出目录运行 `python3 install.py --update`，也可直接运行 `python3 scripts/update.py`。更新收尾时，只有核实运行中的是同一安装按需启动的旧版服务、且没有会话在工作，才会换版并在原地址核对实际运行版本。会话忙时继续使用原服务，能核实时输出仍在运行的版本。等工作结束，重开 Claude Code 会话可再次尝试符合条件的换版，也可运行 `aiteam service restart`。收尾检查对已停止、已暂停、另行托管或来自其他安装的服务不做启停。旧数据目录的搬迁另有独立检查，见下文。
+- **插件安装**。按方式 A 刷新 marketplace 并更新插件。首次重启 Claude Code 会更新 Python 包，再按提示重启以加载更新后的 hook 和 MCP。空闲时，stdio MCP 启动可替换符合条件的同源旧服务。
+- **桌面安装**。桌面版首次成为所选数据库的启动来源时，默认登录后保持 API 运行，保留已保存的选择。安装或更新桌面版时，已有的其他安装可以继续作为启动来源。可通过桌面版的切换操作更换来源。参见[桌面安装与更新](desktop/install.zh-CN.md#使用与排错)。
+- **旧启动入口**。如果提示发现早于共享服务机制的安装，按提示命令更新，或在确认不用后移除那份安装。另一份 Python 解释器下的旧安装仍可能按旧规则启动服务。
+- **macOS 同步中心**。如果更新器提示已加载的 center LaunchAgent 仍在使用旧命令，在同步中心运行 `python3 scripts/install_center_launchd.py --apply` 显式迁移。常规更新不会改写 LaunchAgent 配置。
+
+源码更新后，即使 API 已换版，也要重启 Claude Code，让新会话加载已安装的 hook 与 MCP 配置。用 `aiteam service status` 核对地址、运行版本、启动来源和接口兼容性。本机 API 持续无应答时，从终端执行 `aiteam service restart`。已暂停的按需服务用 `aiteam service start` 恢复，已停止的托管服务交给原管理器恢复。
 
 ### 验证安装
 
-```bash
-# Use the actual running API port; 8000 is the usual default.
-curl http://127.0.0.1:8000/api/health
-# Expected: {"status": "ok"}
-```
+用 `aiteam service status` 查看 API 实际地址。打开该地址的 Dashboard，或请求该地址下的 `/api/health` 并核对 `"status": "ok"`。
 
 只移除 Codex 这一端时，先预览再执行：
 
@@ -479,7 +523,7 @@ MCP server 可按客户端暴露完整工具清单或较小的工具集。两个
 | 组名 | 工具数 | 组名 | 工具数 | 组名 | 工具数 |
 |---|---|---|---|---|---|
 | task * | 9 | project | 6 | links | 3 |
-| team * | 2 | agent | 7 | channels | 6 |
+| team * | 2 | agent | 6 | channels | 8 |
 | memory * | 6 | meeting | 10 | task_analysis | 2 |
 | infra * | 8 | briefing | 4 | watchdog | 1 |
 | reports * | 3 | analytics | 4 | workflows | 3 |
@@ -538,7 +582,7 @@ npm run dev
 ![统一检索](docs/screenshots/unified-search.png)
 
 ### 待处理 — 提示
-OS 在会话开始、你下一条消息或一轮结束时告诉你的事，都记在同一本中英双语账上：等你决定的事项、发给 Claude 或 Codex Leader 的点名消息，以及一条只关乎 Codex 的 hook 授信提示（已暂缓一天）。当场显示过的拦截与分支切换留在下方，只读存档。
+OS 在会话开始或你下一条消息时告诉你的事，都记在同一本中英双语账上：等你决定的事项、发给 Claude 或 Codex Leader 的点名消息，以及一条只关乎 Codex 的 hook 授信提示（已暂缓一天）。当场显示过的拦截与分支切换留在下方，只读存档。
 ![待处理提示](docs/screenshots/pending-notices.png)
 
 ### 待处理 — 决策
@@ -571,14 +615,12 @@ agent 提给你的问题，每条附可选方案、建议、标签和紧急程�
 
 ---
 
-## 等信、通知与继续工作
+## 通知与继续工作
 
 这些是不同的操作，不是一套通用后台调度器：
 
+- **点名唤醒**：对端在信道里点名本机会话时，空闲会话会自己起一轮去读。默认开启，可在设置页按宿主关闭。
 - **开口时提示**：已安装未读 Hook 可在宿主开始下一次用户触发的回合时显示消息。
-- **显式等待**：任一宿主均可在活动回合中调用 `channel_wait`，返回消息或超时，不自动标记已读。
-- **Claude Code 会话 watcher**：既有 CC 专属 watcher 在启用并具备相应读者身份与权限时，可驱动存活的 Claude 会话。
-- **Codex 回合结束后**：本版不提供来信自动唤醒。持久收件记录保留给后续回合读取。
 
 通知、授权与执行分别判断。存在待办或收到新消息，不等于获准启动无关工作。
 
@@ -615,17 +657,13 @@ AI Team OS 可围绕其他 MCP server 协调记录与交接，不必重新实现
 
 不必。任一端都可使用共享 OS 服务。接入两端可做跨宿主交接，不要求合并配置或凭据。
 
-### 回合结束后，OS 会继续运行 Codex 吗？
-
-不会。`channel_wait` 是显式等待中的调用，开口时未读提示也需要新的回合。本版不增加空闲 Codex 会话的唤醒机制。
-
 ### 为什么模型、时长或用量显示未知？
 
 OS 只展示能归属的证据。原生元数据缺失时保持未知，工具时长需要可信时刻，完整 Codex token/费用归因尚未完成。历史调用没有可靠 ID 时，不靠猜测标记完成。
 
 ### 为什么文件已更新，Dashboard 仍可能显示旧行为？
 
-运行 API、构建后的 Dashboard、已安装适配器文件与宿主 Hook 授信是不同层。应配套更新，再用实际事件核验整条链路；仅重载 MCP 不会同时替换所有层。
+文件更新后，旧 API 进程可能仍在服务。用 `aiteam service status` 核对运行版本，重启宿主加载已安装的 hook 与 MCP，再到 Dashboard 核对一条真实事件。详见[共享 API 与更新](#共享-api-与更新)。
 
 ### 终端启动时会提醒 OS 有新版吗？
 
@@ -636,7 +674,7 @@ OS 只展示能归属的证据。原生元数据缺失时保持未知，工具�
 ## MCP 工具一览
 
 <details>
-<summary>展开查看工具全景（126 个 MCP 工具，分布在 20 个模块）</summary>
+<summary>展开查看工具全景（127 个 MCP 工具，分布在 20 个模块）</summary>
 
 > 下表为精选摘录——全量清单在 `src/aiteam/mcp/tools/`，由 `scripts/check_readme_numbers.sh` 机器计数校验。
 
@@ -700,29 +738,26 @@ OS 只展示能归属的证据。原生元数据缺失时保持未知，工具�
 
 | 工具 | 说明 |
 |------|------|
-| `channel_send` | 向频道发送消息（team:/project:/global），支持 @mention |
+| `channel_send` | 向频道发信，可点名项目中的当前会话名 |
 | `channel_read` | 读取频道消息 |
-| `channel_wait` | 补读定向收件箱，然后以 WebSocket 等待对端消息；纯读、不自动 ACK |
-| `channel_mentions` | 获取 Agent 的未读 @提及 |
+| `channel_unread` | 统计会话在项目各频道的未读 |
+| `channel_read_ack` | 将频道的已读进度确认到实际读完的最后一条 |
+| `channel_mentions` | 按给定名字查点名历史 |
+| `channel_identity` | 改名、恢复系统默认名或增减会话负责的任务 |
+| `channel_who` | 查当前会话名、任务负责人及可识别的 Codex 窗口 |
+| `session_launch` | 在已登记项目中打开新会话，带上第一句话和来源说明 |
 
-`channel_wait` 保持一次 MCP 调用等待：先订阅，再补读按项目、收件人和发送者隔离的
-收件箱，随后由事件触发返回持久化正文。不调度模型、不启动后台守护，也不能重新启动
-已结束的 Desktop 回合。默认等待 45 秒，最大 7200 秒（空闲会话一次调用可挂两小时）；`io_timeout_seconds` 独立控制
-连接、订阅确认和每次 HTTP 读取预算，默认 10 秒、最大 60 秒。客户端请求超时应大于
-`timeout_seconds + 4 * io_timeout_seconds + 5`。取消须发送 MCP 取消通知或关闭会话，
-仅本地超时或取消本地协程不会通知
-服务端。断线明确报错并返回已验证的 `resume_cursor`，不伪装空收件箱；首次用 `since`
-指定历史下界，之后使用实际
-处理页的 `next_cursor` 续读。游标绑定收件范围，按 SQLite 插入顺序推进，不因旧时间戳
-的晚提交而漏信；锚点被删除或复用时明确报错，不静默跳页。等待从不自动标已读，旧徽章
-的时间戳 ACK 与这个交付游标相互独立。重试未处理页可能重复返回，以消息 ID 去重。
+用 `channel_who` 查收件人的当前 `name`，也可传 `task_id` 找负责人。要在任务本身留言，用 `task_memo_add`。
+点名必须能从工作目录推断项目或显式传 `project_id`。任一点名被拒，整条不存，`rejected` 会给出改法。
+已知收件人离场时，信会保存，回执在 `unheld` 中说明。用自己的当前名字作为 `sender` 方便对方回复。
+API 能识别本项目的 Claude Code 发件会话时会补上这个名字。
 
-成功响应中的 `delivery_source` 标明返回分支：`replay` 是初始补读，`event` 是收到候选
-WebSocket 事件后补读，`timeout_read` 是等待到期后的末次补读。末次补读仍可能返回消息，
-空页才返回 `status=timeout`。该字段证明执行了哪条分支，不保证页内每条消息都有对应
-推送帧；错误响应不声明交付来源。
+按提示读信，然后每个频道确认一次，取该频道实际读完的最后一条作为已读进度。
+Codex 用提示里的当前名字作为 `reader`。旧名和以往发给宿主共享名、任务名的未读可继续从收件箱读完。
+另一会话接手已经放出的名字时，该名字的未读一起转给它。
 
-
+设置页的「允许 agent 拉起新会话」默认开启。关闭后，命令行和 Dashboard 仍可用。拉起需要单机 API 只监听回环地址。
+宿主可能要求你先在新窗口确认目录信任。点名和消息不会开窗。拉起记录会保留首句全文。
 
 ### 辩论系统
 
@@ -858,19 +893,17 @@ OS 内最大的单一工具族——从扫描到集成的完整研究漏斗：
 
 | 工具 | 说明 |
 |------|------|
-| `os_health_check` | 健康检查，并按需校正已核验的本地 API PID 台账 |
+| `os_health_check` | 检查 MCP 能否访问 API，并核验本机 API 进程身份 |
 | `os_restart_api` | 安全重启；`dry_run=true` 预检导入，`source_root` 指定开发 checkout |
 | `os_config_change` | 经预览同意后才改用户的安装：先预览（逐文件 sha256 与 10 分钟 token），再带用户原话应用；写前备份并记一条决策事件 |
 | `event_list` | 查看系统事件流 |
 | `agent_activity_query` | 查询 Agent 活动历史和统计数据 |
 | `find_skill` | 三层渐进技能发现（快速推荐 / 分类浏览 / 完整详情） |
 
-开发时可先调用 `os_restart_api(source_root="/绝对仓库路径", dry_run=true)`，只检查导入，
-不关闭服务。正式重启切换工作目录时保留原数据库目标。健康检查仅认领管理端口上身份已核验
-的进程，不认领其他监听者；这是按需自愈，不是后台守护。
-`psutil` 已显式声明为运行依赖。POSIX 缺失该依赖时仍可只读核验已有 API 和已确认死亡
-的锁持有者；身份不明时不杀进程、不启动重复服务。健康检查读取当前端口文件或显式
-API 地址，支持非默认端口。
+开发时可先调用 `os_restart_api(source_root="/绝对仓库路径", dry_run=true)`，预检导入而不启停服务。
+重启沿用原数据库和登记地址。API 无应答或 MCP 连不通时，在终端运行 `aiteam service restart`。
+重启会核实本机服务的归属和会话是否在工作。`aiteam service status` 可查看运行中的 API 地址、
+版本与启动来源。
 
 事件推送以有超时的并发发送隔离慢 WebSocket 客户端；Dashboard 在 200 毫秒窗口内合并
 查询刷新，正常等待中的请求不因新事件被取消。刷新超过 30 秒才取消该次捕获的请求，
@@ -931,8 +964,8 @@ Claude Code 可将分发版安装为原生 Agent 定义，包括 Claude Code 配
 - [x] 8 种结构化会议模板，支持关键词自动匹配
 - [x] Agent 模板库与推荐引擎；2026-11 按工作形态改版为 8 个 Agent 模板，带项目槽位
 - [x] 四层防线规则体系（37 条规则）+ 行为强制
-- [x] Dashboard 指挥中心（React 19）— 26 个页面，含 `/workflows` 泳道、Workflow 详情、Ecosystem 套件、`/usage` 用量归因、`/usage/accounts` 套餐可用量与模型治理 Settings
-- [x] 126 个 MCP 工具，分布在 20 个模块中
+- [x] Dashboard 指挥中心（React 19）— 27 个页面，含 `/workflows` 泳道、Workflow 详情、Ecosystem 套件、`/usage` 用量归因、`/usage/overview` 用量走势与 API 等值金额、`/usage/accounts` 套餐可用量与模型治理 Settings
+- [x] 127 个 MCP 工具，分布在 20 个模块中
 - [x] CC Workflow 观测层（自动追踪 + /workflows Dashboard + workflow_list / workflow_get / workflow_reconcile）
 - [x] 知识层——零 LLM 引用图谱 + 三臂 RRF 统一检索（v1.8.0）
 - [x] Claude Code 模型治理：基于 transcript 的发现与启动默认值（v1.8.1）
@@ -984,10 +1017,10 @@ Claude Code 可将分发版安装为原生 Agent 定义，包括 Claude Code 配
 ```
 ai-team-os/
 ├── src/aiteam/
-│   ├── api/           — FastAPI REST 端点（275 条路由）
+│   ├── api/           — FastAPI REST 端点（288 条路由）
 │   ├── mcp/
 │   │   ├── server.py  — MCP 服务器入口
-│   │   └── tools/     — 20 个工具模块（共 126 个 MCP 工具）
+│   │   └── tools/     — 20 个工具模块（共 127 个 MCP 工具）
 │   ├── loop/          — 任务墙引擎 + Watchdog + 已冻结的失败分析
 │   ├── meeting/       — 会议系统
 │   ├── memory/        — 团队记忆
@@ -1001,7 +1034,7 @@ ai-team-os/
 │   ├── agent-templates/ — 带项目槽位的模板源（aiteam agents compose）
 │   ├── harness/codex/ — 独立 Codex 适配器、Hook 清单与 helper
 │   └── .claude-plugin/ — Claude Code 插件清单
-├── dashboard/         — React 19 前端（26 个页面）
+├── dashboard/         — React 19 前端（27 个页面）
 ├── scripts/           — 预检 + 红线不变量机检（含 README 数字机检）
 ├── docs/              — 设计文档 + 生态集成配方
 ├── tests/             — 单测、集成与端到端检查

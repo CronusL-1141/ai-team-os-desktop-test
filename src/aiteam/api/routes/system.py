@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Header, HTTPException
 
-from aiteam.types import RouteSurface
+from aiteam.api.contract import declared_answer
+from aiteam.types import RouteSurface, ShutdownAnswer
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +370,7 @@ async def _delayed_exit() -> None:
     inside the request task and could be swallowed by the server.
     """
     await asyncio.sleep(RESPONSE_FLUSH_SECONDS)
-    # hook 后台作业（用量记账、workflow 对账）有界收尾：hook 回执 deferred 之后写库才在
+    # 会话拉起与 hook 后台作业（用量记账、workflow 对账）共用收尾预算：hook 回执 deferred 之后写库才在
     # 后台发生，而本端点硬退、不走 lifespan 的 cleanup_dependencies，不在这里等就会丢掉
     # SessionEnd 终测与子 agent 记账。必须在 WAL checkpoint 与 os._exit 之前；上限
     # BACKGROUND_DRAIN_TIMEOUT_SECONDS 落在 os_restart_api 给旧进程的 10s 退出预算内。
@@ -377,13 +379,10 @@ async def _delayed_exit() -> None:
     # 锁库时的退出时长：0.5 + 3 + 2（exit_writes）≈ 5.5s（checkpoint 此时跳过，见下）。
     try:
         from aiteam.api import deps as _deps
-        from aiteam.api.hook_translator import BACKGROUND_DRAIN_TIMEOUT_SECONDS
 
-        translator = getattr(_deps, "_hook_translator", None)
-        if translator is not None:
-            await translator.drain(timeout=BACKGROUND_DRAIN_TIMEOUT_SECONDS, leave_leftovers=True)
+        await _deps.drain_session_jobs(leave_leftovers=True)
     except Exception:  # noqa: BLE001 - 退出路径绝不因此阻塞
-        logger.warning("Hook background drain on shutdown failed (ignored)", exc_info=True)
+        logger.warning("Session job drain on shutdown failed (ignored)", exc_info=True)
     # 退出前的两笔写库，并发、共用 exit_writes 的 2s 预算，超时就放下不等（取消切不断等锁
     # 的写，见 exit_writes 模块说明），随后 os._exit 结束它们：
     # - 请求账本（含 hook 入库计数）的未落库部分：本端点硬退、不走 lifespan 收尾，不在这里
@@ -406,6 +405,12 @@ async def _delayed_exit() -> None:
         logger.debug("WAL checkpoint skipped: database locked (exit writes left: %s)", abandoned)
     else:
         _wal_checkpoint_best_effort()
+    # 价格目录刷新的子进程放在最后杀：drain 期间新起的刷新也一并杀掉。os._exit 不会带走
+    # 子进程，留着它会在本进程退出后替换目录文件。此后不再有 await，不会再起新的刷新。
+    # 等回收的上限 STOP_SECONDS 计入退出预算，不占 exit_writes 的 2s。
+    from aiteam.services.pricing_refresh import stop_refresh
+
+    await stop_refresh()
     from aiteam import diagnostics
     from aiteam.api.lifecycle_diagnostics import record_lifecycle_event
 
@@ -417,8 +422,11 @@ async def _delayed_exit() -> None:
     os._exit(0)
 
 
-@router.post("/shutdown")
-async def shutdown() -> dict:
+@router.post("/shutdown", **declared_answer(ShutdownAnswer))
+async def shutdown(
+    expected_pid: Annotated[int | None, Header(alias="X-AITeam-Expected-PID")] = None,
+    expected_created_at: Annotated[float | None, Header(alias="X-AITeam-Expected-Created-At")] = None,
+) -> dict:
     """Gracefully shut down this API process.
 
     Localhost-only by design: the API binds 127.0.0.1, so no external client can
@@ -430,6 +438,17 @@ async def shutdown() -> dict:
     bounded drain of hook background jobs and a best-effort WAL checkpoint.
     """
     pid = os.getpid()
+    if expected_pid is not None or expected_created_at is not None:
+        import psutil
+
+        try:
+            matches = expected_pid == pid and expected_created_at == await asyncio.to_thread(
+                lambda: psutil.Process(pid).create_time(),
+            )
+        except (OSError, psutil.Error):
+            matches = False
+        if not matches:
+            raise HTTPException(status_code=409, detail="本机服务的进程身份已变化，未执行停机。")
     logger.info("Graceful shutdown requested (pid=%d)", pid)
     from aiteam.api.lifecycle_diagnostics import record_lifecycle_event
 

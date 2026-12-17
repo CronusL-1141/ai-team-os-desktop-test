@@ -221,9 +221,10 @@ def test_the_mcp_health_check_reaches_the_api_past_a_proxy(behind_a_proxy):
     env, proxy, api, api_port = behind_a_proxy
     api.answers["/api/health"] = {"status": "ok", "version": "probe"}
     env["PYTHONPATH"] = os.pathsep.join([env["PYTHONPATH"], str(ROOT / "src")])
-    probe = ("import sys\n"
-             "from aiteam.mcp._autostart import _is_api_healthy_on_port\n"
-             "sys.exit(0 if _is_api_healthy_on_port(int(sys.argv[1])) else 3)\n")
+    probe = ("import json, sys\n"
+             "from aiteam.runtime.transport import open_api\n"
+             "with open_api(f'http://127.0.0.1:{sys.argv[1]}/api/health', 2) as response:\n"
+             "    assert json.load(response)['version'] == 'probe'\n")
     proc = _run([sys.executable, "-c", probe, str(api_port)], env, timeout=60)
     assert proc.returncode == 0, proc.stderr
     assert api.gets == ["/api/health"]
@@ -309,10 +310,17 @@ def test_the_suite_refuses_the_live_api_however_it_is_named(isolation_refusals, 
     del isolation_refusals[before:]  # provoked on purpose: not a leak of this test
 
 
+# What a hook cannot run without, unlike hook_core and user_notice: workflow_reminder reads every line through
+# shell_lexer, split out of it.
+_PARTS = {"workflow_reminder.py": ("shell_lexer.py",)}
+
+
 def _alone(tmp_path: Path, name: str) -> Path:
     """``name`` copied into a folder of its own: no hook_core.py, no user_notice.py beside it."""
     folder = tmp_path / f"alone-{name}"
     folder.mkdir()
+    for part in _PARTS.get(name, ()):
+        shutil.copy2(HOOKS / part, folder / part)
     return Path(shutil.copy2(HOOKS / name, folder / name))
 
 
@@ -340,8 +348,6 @@ WRAPPER_HOOKS = [
     ("inject_subagent_context.py", [], "SubagentStart"),
     ("permission_denied_recovery.py", [], "PermissionDenied"),
     ("session_bootstrap.py", [], "SessionStart"),
-    ("turn_end_guard.py", [], "Stop"),
-    ("turn_end_guard.py", ["user-prompt"], "UserPromptSubmit"),
     ("workflow_reminder.py", ["PreToolUse"], "PreToolUse"),
 ]
 

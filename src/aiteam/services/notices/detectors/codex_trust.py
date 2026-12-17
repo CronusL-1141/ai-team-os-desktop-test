@@ -28,16 +28,22 @@ import time
 import tomllib
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from sqlalchemy import exists, or_, select
 
+from aiteam.desktop import layout
+from aiteam.hooks import hook_versions
+from aiteam.services import codex_release, managed_paths
 from aiteam.services.codex_home import configured_codex_home
 from aiteam.services.notices.detectors import DetectContext, Finding, NoDataError, Scope
 from aiteam.services.notices.detectors.codex_copies import (
     OBSERVER_DIRNAME,
+    RECEIPT_NAME,
     codex_home,
     file_signature,
     read_bounded,
+    read_receipt,
 )
 from aiteam.storage.connection import get_session
 from aiteam.storage.models import AgentModel, EventModel
@@ -117,62 +123,64 @@ def trusted_hash(event: str, group: dict, handler: dict, *, windows: bool = Fals
     return "sha256:" + hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _owned(command: object, installed: Path) -> bool:
-    if not isinstance(command, str):
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=";&|<>()")
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        parts = list(lexer)
-    except ValueError as exc:
-        raise UnsupportedDeclarationError from exc
-    if not parts:
-        return False
+class AdapterHook(NamedTuple):
+    path: Path
+    program_root: Path | None = None
 
-    def installed_script(part: str) -> bool:
-        candidate = Path(part)
-        if not candidate.is_absolute() or candidate.suffix not in {".py", ".sh"}:
-            return False
-        try:
-            # Installer commands may retain the original CODEX_HOME spelling,
-            # while native state keys use its canonical path. Resolve only the
-            # parent: a missing script still has a meaningful declaration.
-            return candidate.parent.resolve() == installed.resolve()
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise UnsupportedDeclarationError from exc
+
+def adapter_hook(command: object, installed: Path) -> AdapterHook | None:
+    """Find the script actually selected by a direct, Python, or fixed desktop command."""
+    if not isinstance(command, str) or not command.strip():
+        return None
 
     def references_install(text: str) -> bool:
-        # Alias comparison, not resolution: the configured spelling is matched as written.
         configured = configured_codex_home()
         aliases = [str(installed)]
         if configured:
             aliases.append(str(Path(configured) / "hooks" / OBSERVER_DIRNAME))
+        if os.name == "nt":
+            return any(alias.replace("/", "\\").lower() in text.replace("/", "\\").lower() for alias in aliases)
         return any(alias in text for alias in aliases)
 
-    # The installer writes '<python> <absolute script> args'. A path merely
-    # echoed or passed as another program's input is not an owned hook.
-    if any(token and all(char in ";&|<>()" for char in token) for token in parts) and references_install(command):
+    try:
+        parts = hook_versions.command_args(command)
+        shell = parts
+        if os.name != "nt":
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            shell = list(lexer)
+    except ValueError as exc:
+        raise UnsupportedDeclarationError from exc
+    if any(token and all(char in ";&|<>()" for char in token) for token in shell) and references_install(command):
         raise UnsupportedDeclarationError
-    if installed_script(parts[0]):
-        return True
-    if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", Path(parts[0]).name):
-        if len(parts) > 1 and not parts[1].startswith("-"):
-            if installed_script(parts[1]):
-                return True
-            if references_install(parts[1]):
-                raise UnsupportedDeclarationError
-            return False
-    elif Path(parts[0]).name in {"echo", "printf"}:
-        return False
+    operand = codex_release.hook_operand(parts)
+    launcher = Path(parts[0])
+    if operand is not None and operand.is_absolute():
+        path = Path(operand)
+        try:
+            # The trust key can be canonical when the registered script uses an alias.
+            if path.parent.resolve() != installed.resolve():
+                return None
+            if launcher.name.lower() not in {"aiteam-host", "aiteam-host.exe"}:
+                return AdapterHook(path)
+            receipt = read_receipt(installed.parent.parent)
+            if receipt.get("provider") == "package":
+                program_root = Path(receipt["program_root"])
+                if launcher == layout.executable(program_root, "aiteam-host"):
+                    return AdapterHook(path, program_root)
+        except (OSError, RuntimeError, ValueError, NoDataError) as exc:
+            raise UnsupportedDeclarationError from exc
+    if launcher.name in {"echo", "printf"}:
+        return None
     # Expansion, flags and shell/env wrappers are unknown, not unrelated.
     if references_install(command):
         raise UnsupportedDeclarationError
-    return False
+    return None
 
 
-def _trust_state(home: Path, config: dict, manifest: dict) -> str:
-    """Return trusted/untrusted/unverified, or no-data for no applicable hooks."""
+def _hook_states(home: Path, config: dict, manifest: dict) -> tuple[list[tuple[AdapterHook, str]], bool]:
+    """Proven adapter paths and native trust states, plus any unverified declarations."""
     hooks = manifest.get("hooks")
     settings = config.get("hooks", {})
     if not isinstance(hooks, dict) or not isinstance(settings, dict):
@@ -190,9 +198,8 @@ def _trust_state(home: Path, config: dict, manifest: dict) -> str:
     if enabled is False:
         raise NoDataError  # deliberate feature disable is not missing trust
     installed = home / "hooks" / OBSERVER_DIRNAME
-    count = 0
+    found: list[tuple[AdapterHook, str]] = []
     unknown = False
-    untrusted = False
     for event, groups in hooks.items():
         if not isinstance(groups, list):
             raise NoDataError
@@ -203,11 +210,9 @@ def _trust_state(home: Path, config: dict, manifest: dict) -> str:
                 if not isinstance(handler, dict):
                     raise NoDataError
                 try:
-                    command = (handler.get("commandWindows", handler.get("command_windows", handler.get("command")))
-                               if os.name == "nt" else handler.get("command"))
-                    if not _owned(command, installed):
+                    hook = adapter_hook(codex_release.handler_command(handler), installed)
+                    if hook is None:
                         continue
-                    count += 1
                     event_key = _EVENTS.get(event, event)
                     key = f"{home / 'hooks.json'}:{event_key}:{group_index}:{handler_index}"
                     state = states.get(key, {})
@@ -216,22 +221,52 @@ def _trust_state(home: Path, config: dict, manifest: dict) -> str:
                     if state.get("enabled") is False:
                         # /hooks disabling is an explicit host choice, not a
                         # reason to tell the user to grant trust again.
+                        found.append((hook, "disabled"))
                         continue
                     current = trusted_hash(event, group, handler, windows=os.name == "nt")
                     saved = state.get("trusted_hash")
                     if saved is not None and not isinstance(saved, str):
                         raise UnsupportedDeclarationError
-                    if saved != current:
-                        untrusted = True
+                    found.append((hook, "trusted" if saved == current else "untrusted"))
                 except UnsupportedDeclarationError:
                     unknown = True
-    if untrusted:
+    return found, unknown
+
+
+def _trust_state(home: Path, config: dict, manifest: dict) -> str:
+    """Return trusted/untrusted/unverified, or no-data for no applicable hooks."""
+    found, unknown = _hook_states(home, config, manifest)
+    if any(state == "untrusted" for _, state in found):
         return "untrusted"
     if unknown:
         return "unverified"
-    if not count:
+    if not found:
         raise NoDataError
     return "trusted"
+
+
+def read_config(home: Path) -> dict:
+    """Read the Codex settings as bounded TOML data."""
+    try:
+        return tomllib.loads(read_bounded(home / "config.toml", _MAX_CONFIG_BYTES).decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise NoDataError from exc
+
+
+def trusted_adapter_hooks(home: Path, config: dict) -> frozenset[AdapterHook]:
+    """Read the registered, enabled adapter scripts Codex is allowed to execute."""
+    manifest_path = home / "hooks.json"
+    signature = file_signature(manifest_path)
+    try:
+        manifest = json.loads(read_bounded(manifest_path, _MAX_CONFIG_BYTES))
+    except (ValueError, UnicodeError) as exc:
+        raise NoDataError from exc
+    if not isinstance(manifest, dict):
+        raise NoDataError
+    hooks, _ = _hook_states(home, config, manifest)
+    if file_signature(manifest_path) != signature:
+        raise NoDataError
+    return frozenset(hook for hook, state in hooks if state == "trusted")
 
 
 class CodexTrustDetector:
@@ -254,26 +289,32 @@ class CodexTrustDetector:
 
     def _inspect(self) -> tuple[str, str]:
         home = codex_home()
-        paths = (home / "config.toml", home / "hooks.json")
-        signatures = tuple(file_signature(path) for path in paths)
-        identity = str(home), signatures
+        config_path, manifest_path = home / "config.toml", home / "hooks.json"
+        receipt = home / "hooks" / OBSERVER_DIRNAME / RECEIPT_NAME
+
+        def signatures() -> tuple[tuple, ...]:
+            return file_signature(config_path), file_signature(manifest_path), managed_paths.signature(home, receipt)
+
+        before = signatures()
+        # A linked receipt may change without its link changing, so inspect it afresh.
+        identity = (str(home), before) if before[-1][0] in {"absent", "present"} else None
         now = time.monotonic()
         if self._cache is not None and self._cache[0] == identity and now - self._cache[1] < _CACHE_SECONDS:
             return self._cache[2]
+        config = read_config(home)
         try:
-            config = tomllib.loads(read_bounded(paths[0], _MAX_CONFIG_BYTES).decode("utf-8"))
-            raw = read_bounded(paths[1], _MAX_CONFIG_BYTES)
+            raw = read_bounded(manifest_path, _MAX_CONFIG_BYTES)
             manifest = json.loads(raw)
         except (ValueError, UnicodeError) as exc:
             raise NoDataError from exc
         if not isinstance(manifest, dict):
             raise NoDataError
         state = _trust_state(home, config, manifest)
-        if signatures != tuple(file_signature(path) for path in paths):
+        if before != signatures():
             raise NoDataError
-        digest = hashlib.sha256(str(paths[1]).encode() + b"\0" + raw).hexdigest()[:8]
+        digest = hashlib.sha256(str(manifest_path).encode() + b"\0" + raw).hexdigest()[:8]
         result = state, f"codex_untrusted:{digest}"
-        self._cache = identity, now, result
+        self._cache = (identity, now, result) if identity is not None else None
         return result
 
     async def detect(self, ctx: DetectContext) -> list[Finding]:

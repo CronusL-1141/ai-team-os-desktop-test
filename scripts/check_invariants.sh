@@ -268,6 +268,14 @@ else
   ok I5 "无 venv 违规"
 fi
 
+I5D_OUT="$(python3 scripts/check_desktop_sources.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I5d "$I5D_OUT"
+else
+  fail I5d "桌面程序的运行边界发生漂移
+$I5D_OUT"
+fi
+
 # ── I6: README 数字机检（事故: 2026-07 审计发现 18 页/631+ 测试/30+ 生态工具三处数字腐烂，全部源于手工维护）──
 I6_OUT="$(bash scripts/check_readme_numbers.sh 2>&1)"
 if [ $? -eq 0 ]; then
@@ -275,6 +283,14 @@ if [ $? -eq 0 ]; then
 else
   fail I6 "README 数字漂移 —— 双语 README 与代码实测不符:
 $I6_OUT"
+fi
+
+I6D_OUT="$(python3 scripts/check_desktop_baseline.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I6d "原有 CLI 命令、桌面入口和 MCP 安装入口齐全"
+else
+  fail I6d "桌面命令注册或入口发生漂移
+$I6D_OUT"
 fi
 
 # ── I7: ruff lint 门禁（事故: 2026-07-21/22 两次 agent 交付代码未过 ruff 致公仓 CI Lint 红，人工验收清单靠不住，机器把关）──
@@ -499,15 +515,14 @@ else
   fail I20 "scripts/check_codex_isolation.py 缺失 —— 单向边界失去唯一的机检背书"
 fi
 
-# ── I21: 两侧信道读者标识互斥（未读水位按 reader 记账，两侧若共用同一个 reader，一侧读完
-#        推进水位会连带清掉另一侧的徽章——发给它的消息永远不会被提示，而两侧各自的测试
-#        全都照常通过。这条失效完全无声，只有机检拦得住 ──
+# ── I21: 旧信道共享名仍用于读存量消息，两侧的 reader 必须互斥且与 types.SHARED_NAMES 一致。
+#        重名会让一侧读完清掉另一侧的徽章，漏登记又会把保留名误作普通收件名。 ──
 if [ -f scripts/check_reader_identity.py ]; then
   I21_OUT="$(python3 scripts/check_reader_identity.py 2>&1)"
   if [ $? -eq 0 ]; then
     ok I21 "信道读者身份（${I21_OUT#\[OK\] I21: }）"
   else
-    fail I21 "读者身份冲突 —— 一侧清零会连带吃掉另一侧的未读:
+    fail I21 "共享名冲突或与共享名表不一致 —— 一侧清零会连带吃掉另一侧的未读，或共享名被当成普通名字:
 $I21_OUT"
   fi
 else
@@ -820,9 +835,10 @@ fi
 # ── I26: 点名唤醒构造闸（事故: 生产 API 进程的环境里带着拉起它的那个 CC 会话的收件 socket、
 #        收件 token 与会话 id——MCP 自动拉起、os_restart_api、Codex 两个脚本拉起 API 都不传或
 #        照抄 os.environ。持有这枚 token 的进程能以该会话子进程的身份往它的收件 socket 投帧，
-#        宿主不会把它当外来 peer 降权；fleet 拉起的 claude 还会带上拉起者的项目目录与会话标记）。
-#        规格见 docs/wake-layer-relocation-design.md §9.2（API 不继承哪些会话变量）与 §12（I26 各条目）；
-#        本段是 ② 全部与 ① 的 unix socket 部分，其余条目随点名唤醒推送的代码同批加入。
+#        宿主不会把它当外来 peer 降权；当时 fleet 拉起的 claude 还会带上拉起者的项目目录与会话标记，
+#        该拉起路径已随 fleet_dispatch 退役）。
+#        规格见 docs/wake-layer-relocation-design.md §8（I26 各条目）与 §2.3（批 0：API 不继承哪些会话变量）；
+#        本机来源的修订见 docs/wake-native-local-design.md §5。
 #        实现在 scripts/check_wake_push.py（语法解析，含未跟踪文件）：
 #        ② (a) 每一处拉起 API 的调用带 env=，其值直接来自 session_env.scrub_session_env；提到
 #              API 模块的字符串必须能追到一处受检的拉起，或登记为不拉起 / 进程内拉起（进程内
@@ -830,8 +846,31 @@ fi
 #           (b) API 模块首条语句自清（覆盖 aiteam up 与手工起服务），API 包以外不得 import 它；
 #           (c) 必剔名单含收件变量前缀与 Claude Code/Codex 会话 id 变量名，剔除函数只有一份，剔除模块只导入标准库；
 #           (d) 剔除模块与本机检以外不得出现收件 token 变量名；
-#           (e) wake_push.py 与 session_registry.py 不得出现 .key 结尾或 "auth" 字面量。
-#        ① src/ 与 plugin/ 下 asyncio.open_unix_connection 与 socket.AF_UNIX 只许出现在 wake_push.py。
+#           (e) 推送代码（api/wake_push/ 下各文件与台账仓储）与 session_registry.py 不得出现 .key 结尾或 "auth" 字面量。
+#        ① 推送入口 wake_on_message 在非测试代码里只在 PUSH_ENTRY_CALLERS 登记的函数里各调用 1 次（现在只有
+#           send_channel_message；局域网路由接入时在那里登记第二个具名函数，变成恰好两处）；传输调用 .deliver
+#           只在入口文件里出现 1 次；推送包外不得引用 TRANSPORT/TRANSPORTS、不得调 .deliver/.unreachable，
+#           例外登记在 TRANSPORT_USERS 并写理由（现在只有 B0 验收脚本）；src/ 与 plugin/ 下
+#           asyncio.open_unix_connection 与 socket.AF_UNIX 只许出现在 CC 传输文件 wake_push/claude_code.py。
+#        ③ 指针模板 render 的五个形参与本机正文模板的七个形参分别核对。CC 传输往
+#           socket 写的字节只来自 _write 的形参，_write 的帧是 frame_bytes(text) 的直接调用，text 在同一函数里
+#           只由 text_for 赋值；Codex 传输命令里的正文是拉起子进程那个函数的形参，该函数只被直接调用，每处
+#           调用传的都是本函数里只由 text_for 赋值的名字；指针模板与两个传输里不出现 content、sender、metadata、
+#           mentions、name、base_name、task_id。
+#        ④ CC 帧只有 frame_bytes 里的一个字典字面量，键恰为 type、message，message 的键恰为 content；
+#           不用 dict()，不出现 from、from-mode、priority、msg_id、auth 字面量与 .key 结尾的字面量。
+#        ⑤ 两个开关缺省值是模块级布尔字面量；入口与观测侧两个记录函数的第一条语句是开关判断；调传输前再判一次。
+#        ⑥ 推送代码不 import threading/sched/multiprocessing/subprocess/concurrent，无 while 与 asyncio.sleep；
+#           PUSH_CAPS 里每个上限（含两个传输的时限：CC 3 秒、Codex 20 秒）恰好定义一次、是数字字面量、
+#           不超过上限。
+#        ⑦ 水位写入只允许显式清零路由与回合观测的送达推进函数。
+#        ⑧ src/aiteam/mcp/ 下不得 import 推送模块，不得出现开关接口路径。
+#        ⑨ 两条 CLI 路径各限一个进程入口，不经 shell，stdin 接空。独立 Orca 仅按需调用固定的本机
+#           show/read/send，发送一次模板生成的读信指针，单条指令等待上限 6 秒。原生队列参数在同一函数里只赋值一次，
+#           六项列表字面量：程序、"queue"、"--thread"、线程 id、"--message"、正文（程序、线程 id、正文都不是
+#           字面量）；文件里除文档字符串外没有以 --resume、--remote 开头的字面量；asyncio.timeout 用
+#           QUEUE_TIMEOUT_SECONDS。
+#        ⑪ 推送包从 SOURCE_SPECS 按来源取规格，其他位置禁止按来源分支。
 #        边界：运行时拼出的模块路径与变量名看不见；同一条命令只要有一处受检的拉起，它经属性、
 #        容器或别的模块转手的其余用途就不再追；剔除后又用 env.update(os.environ) 一类方法调用
 #        补回也看不见。这些靠审查与读取被拉起进程初始环境的真子进程用例兜底（追不到任何拉起的
@@ -839,13 +878,13 @@ fi
 if [ -f scripts/check_wake_push.py ]; then
   I26_OUT="$(python3 scripts/check_wake_push.py 2>&1)"
   if [ $? -eq 0 ]; then
-    ok I26 "API 不持会话凭据（${I26_OUT}）"
+    ok I26 "点名唤醒构造闸（${I26_OUT}）"
   else
-    fail I26 "API 拉起路径会继承拉起者会话的凭据或身份:
+    fail I26 "点名唤醒构造闸不过（API 继承会话凭据、推送入口或开关判断越界、推送代码起后台或越过上限）:
 $I26_OUT"
   fi
 else
-  fail I26 "scripts/check_wake_push.py 缺失 —— API 不持会话凭据失去机检"
+  fail I26 "scripts/check_wake_push.py 缺失 —— 点名唤醒构造闸失去机检"
 fi
 
 # ── I27: 分发面不得出现内部称谓（事故: v1.13.1 把指代仓库所有者的三字内部称谓从 src/ 与
@@ -920,12 +959,12 @@ fi
 # ── I30: 宿主/数据目录路径只许在 hook_core.py 拼写（事故: 2026-10-22 外部工具把 Claude 配置目录
 #        整体搬走，库离家、MCP 落错配置、orphan 误报；任务 5160c89c / b7d973fd）。
 #        规格见 docs/config-dir-compat-design.md §8，实现在 scripts/check_data_paths.py：
-#        src/aiteam、plugin、scripts 的 *.py 与 install.py，plugin 的命令与技能 Markdown，
-#        scripts/*.sh；三份 hook_core.py 是允许名单（各自命中数相等且每份不超过 5 行）。
+#        src/aiteam、plugin、scripts 的 *.py 与 install.py，plugin 的命令与技能 Markdown、本仓库项目级技能
+#        （.claude/skills）的 Markdown，scripts/*.sh；三份 hook_core.py 是允许名单（各自命中数相等且每份不超过 5 行）。
 #        直接读 CODEX_HOME / CLAUDE_CONFIG_DIR / AITEAM_DATA_DIR 也算一次（任务 f0c5a056）。
 #        名单外命中数是棘轮：大于 I30_MAX 判红，小于则警告并要求把 I30_MAX 降到实际数，
 #        等于才绿；每批合入时降，全部改完后为 0。扫描范围缺失或路径段文件缺失判红。──
-I30_MAX=33
+I30_MAX=30
 if [ -f scripts/check_data_paths.py ]; then
   I30_OUT="$(python3 scripts/check_data_paths.py --max "$I30_MAX" 2>&1)"
   I30_RC=$?
@@ -949,7 +988,7 @@ fi
 #        直接调 urlopen / build_opener 的行是第二个棘轮，现存的是缺 hook_core 时的降级分支（含 hook_delivery）、
 #        send_event 的兜底，以及本来就不走代理的 opener（ProxyHandler({})）和一个维护脚本。──
 I30B_MAX=7
-I30B_OPENS_MAX=29
+I30B_OPENS_MAX=25
 if [ -f scripts/check_api_address.py ]; then
   I30B_OUT="$(python3 scripts/check_api_address.py --max "$I30B_MAX" --max-opens "$I30B_OPENS_MAX" 2>&1)"
   I30B_RC=$?
@@ -975,7 +1014,7 @@ fi
 #        可离线的共享面写路由数是第二个棘轮 I31_OFFLINE_WRITES：它们承诺「ID 可重现、重放幂等」，
 #        往默认 offline_ok 的模块里加写路由会悄悄做出这个承诺，数一变就要有人有意改这个数。──
 I31_MAX=0
-I31_OFFLINE_WRITES=34
+I31_OFFLINE_WRITES=30
 if [ -f scripts/check_route_surfaces.py ]; then
   I31_OUT="$(python3 scripts/check_route_surfaces.py --max "$I31_MAX" --offline-writes "$I31_OFFLINE_WRITES" 2>&1)"
   I31_RC=$?
@@ -1150,6 +1189,78 @@ $I38_OUT"
   fi
 else
   fail I38 "scripts/check_session_record.py 缺失 —— 会话记录失去机检"
+fi
+
+# ── I39: 测试 id 长度上限（事故: 一个参数 b"x"*65537 渲染出 65,627 字符的测试 id，-v 下这一行撑断
+#        GitHub Actions 的日志流，此后所有失败都看不见；CLAUDE.md「大参数必须显式给 id」）。上限与判定
+#        只在 tests/id_length_guard.py：收集阶段超长即判收集错误，每次跑 pytest（含 xdist、CI）都生效，
+#        长 id 本身不会被打印。这里收集一遍全部测试，提交前就抓到只跑了部分测试时漏掉的。──
+I39_OUT="$(python3 -m pytest --collect-only -q -p no:cacheprovider tests/ 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I39 "测试 id 长度（$(printf '%s\n' "$I39_OUT" | grep -E '^[0-9]+ tests? collected' | tail -1)）"
+else
+  fail I39 "收集失败：测试 id 超长（给大参数显式 id）或别的收集错误:
+$(printf '%s\n' "$I39_OUT" | grep -E '^(ERROR|_{3,} ERROR|  [0-9]+ chars: |test id longer)' | head -20)"
+fi
+
+# ── I40: 提交说明带任务号（维护者 12-08 治理裁定第 21 项；事故: 一次合并没写任务号，三条任务的
+#        状态与代码对不上）。只提示，不改退出码：外部贡献、纯文档提交照常放行，合并提交与
+#        release:、chore: 提交豁免。看的是还没推到任何远端跟踪分支的提交；判定只在
+#        scripts/commit_task_ids.py，发版对账（第 12 步）用同一份判定再列一次。──
+I40_OUT="$(python3 scripts/commit_task_ids.py 2>&1)"
+case $? in
+  0) ok I40 "未推送的提交都带任务号" ;;
+  1) warn I40 "未推送的提交里有说明没带任务号的（只提示，不拦；有对应任务就在说明里写上 8 位任务号）:
+$(printf '%s\n' "$I40_OUT" | head -20)" ;;
+  *) warn I40 "无法判断哪些提交未推送，跳过: $I40_OUT" ;;
+esac
+
+# ── I41: 仅显式本机请求可以按固定参数开新窗口，推送、hook、对端面不能启动会话。──
+I41_OUT="$(python3 scripts/check_session_launch.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I41 "$I41_OUT"
+else
+  fail I41 "$I41_OUT"
+fi
+
+# ── I42: 迁移代码与结构代号同步（任务 b521604d，设计 docs/shared-local-service-design.md 4.7）。库记下打开过它的
+#        最高结构代号，代号更低的代码拒绝在它上面启动；这道闸只在「旧代码处理不了的迁移改动都抬了代号」时才
+#        护得住人。scripts/schema_generation.json 记着迁移相关代码的摘要与记录时的代号，两者有一个单独变了就判红：
+#        改了迁移要先判断旧代码能不能处理，能就不动代号，不能就加一，两种都带理由重新记录。摘要不含注释、文档串
+#        与空白；覆盖范围与判定在 scripts/check_schema_generation.py。──
+I42_OUT="$(python3 scripts/check_schema_generation.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I42 "$I42_OUT"
+else
+  fail I42 "迁移相关代码与结构代号不同步:
+$I42_OUT"
+fi
+
+# ── I43: 同库第二个 API 不写库（任务 b521604d，设计 4.3；事故: 抢端口失败的进程在绑定前已跑完启动初始化，
+#        把活跃 Leader 从 busy 改成 waiting，M3 演练实录）。API 进程启动的第一步是取数据库旁的服务锁，取不到就
+#        退出。这里在临时目录建库、按在跑的服务那样持锁，再用真实命令起第二个 API：它必须自行退出、说明库已有
+#        服务，库文件与 WAL 逐字节不变。实现在 scripts/check_service_lock.py。──
+I43_OUT="$(python3 scripts/check_service_lock.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I43 "$I43_OUT"
+else
+  fail I43 "同库第二个 API 写了库、没有退出，或没说明原因:
+$I43_OUT"
+fi
+
+# ── I44: REST 接口与接口代号同步（任务 b521604d，设计 docs/shared-local-service-design.md 4.6）。别的安装的 hook、
+#        MCP、CLI 在请求头里报自己的接口代号，服务拒绝窗口之外的客户端；这道闸只在「旧客户端处理不了的接口改动都
+#        抬了代号」时才护得住人。scripts/api_contract.json 记着路由声明的接口形状（参数、请求体与 2xx 应答的字段、
+#        媒体类型与映射的值；返回裸 dict 的路由经 contract.declared_answer 声明跨版本必读的字段）与记录时的代号
+#        窗口：纯新增要重新记录；删了、改了已有的、新增必填、收紧请求或放宽应答，要先把 API_CONTRACT 加一才记得
+#        进去；客户端逐值识别的应答取值（types.CLOSED_VALUES）加值也算不兼容；健康检查与关停对每一代客户端都要
+#        答，不许不兼容改动。判定在 scripts/check_api_contract.py。──
+I44_OUT="$(python3 scripts/check_api_contract.py 2>&1)"
+if [ $? -eq 0 ]; then
+  ok I44 "$I44_OUT"
+else
+  fail I44 "REST 接口与接口代号不同步:
+$I44_OUT"
 fi
 
 echo

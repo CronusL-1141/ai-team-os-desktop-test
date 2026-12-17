@@ -7,9 +7,12 @@ This file is managed by the tech-lead; other engineers only read-reference it.
 from __future__ import annotations
 
 import enum
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, localcontext
+from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, get_args
 from urllib.parse import urlsplit
 
@@ -19,6 +22,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PlainSerializer,
     ValidationInfo,
     ValidatorFunctionWrapHandler,
     computed_field,
@@ -41,6 +45,70 @@ from aiteam.usage_tally import USAGE_BUCKET_SECONDS
 INVISIBLE_TEXT_ERROR = "invisible_unicode"
 
 
+RuntimeCapability = Literal["api", "mcp", "dashboard"]
+RuntimeManager = Literal["on_demand", "foreground", "center", "resident", "external"]
+
+
+@dataclass(frozen=True)
+class CodexInstallation:
+    """One account's configuration and the installation that can provide its files."""
+
+    home: Path
+    source: Path
+
+    @property
+    def mirrored(self) -> bool:
+        return self.source != self.home
+
+
+@dataclass(frozen=True)
+class LegacyEntry:
+    """A verified startup entry. Only pre-lock installations need an update command."""
+
+    location: Path
+    code_root: Path
+    kind: Literal["source", "plugin", "package"]
+    version: str
+    update_command: str
+    host: Literal["cc", "codex"] = "cc"
+
+
+class RuntimeSource(BaseModel):
+    """Identity reported by the serving installation."""
+
+    model_config = ConfigDict(frozen=True)
+    kind: str
+    code_root: str
+    python: str
+
+
+class RuntimeProvider(RuntimeSource):
+    """A local choice of installation and launcher for subsequent starts."""
+
+    launcher: str = "aiteam.runtime.serve"
+
+
+class RuntimeStatus(BaseModel):
+    """An observation or action result. Only the service publishes its live identity."""
+
+    ok: bool
+    state: Literal["running", "starting", "stopped", "paused", "unavailable", "conflict"]
+    reason: str = ""
+    message: str = ""
+    url: str = ""
+    port: int | None = None
+    pid: int | None = None
+    created_at: float | None = None
+    db_path: str = ""
+    version: str = ""
+    build_id: str = ""
+    manager: RuntimeManager = "on_demand"
+    provider: RuntimeProvider | None = None
+    started: bool = False
+    paused: bool = False
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
 def _refuse_invisible(value: str) -> str:
     finding = scan_invisible(value)
     if finding is not None:
@@ -56,6 +124,13 @@ LongText = Annotated[str, AfterValidator(_refuse_invisible)]
 # Long text relayed from elsewhere (a GitHub repo description): no author is present
 # to refuse, so the invisible characters are dropped and the layout is kept.
 FetchedLongText = Annotated[str, AfterValidator(strip_invisible)]
+
+# An answer field whose values OS's own clients recognize one by one, refusing one they
+# do not know instead of passing it on: a value added to it breaks clients of an older
+# generation, and I44 (scripts/check_api_contract.py) judges it so. Mark the field:
+# ``status: Annotated[LaunchStatus, CLOSED_VALUES]``.
+CLOSED_VALUES_KEY = "x-aiteam-closed-values"
+CLOSED_VALUES = Field(json_schema_extra={CLOSED_VALUES_KEY: True})
 
 
 class SurrogateTolerantBody(BaseModel):
@@ -76,6 +151,165 @@ class SurrogateTolerantBody(BaseModel):
         return replace_lone_surrogates(data) if has_lone_surrogate(data) else data
 
 
+AdapterHost = Literal["cc", "codex"]
+AdapterAction = Literal["status", "connect", "disconnect", "repair", "forget", "detach"]
+AdapterPhase = Literal["preview", "prepare", "commit", "undo", "finish"]
+
+
+class AdapterRequest(BaseModel):
+    """One explicit action from this machine's settings page."""
+
+    model_config = ConfigDict(extra="forbid")
+    host: AdapterHost
+    root: Path
+    action: AdapterAction
+    dry_run: bool = False
+
+    @field_validator("root")
+    @classmethod
+    def selected_folder(cls, value: Path) -> Path:
+        if not value.is_absolute() or "\x00" in str(value):
+            raise ValueError("请选择配置根目录的绝对路径")
+        return value
+
+
+class AdapterTarget(BaseModel):
+    """One physical host configuration, one selected source, and the program recording the change."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    host: AdapterHost
+    root: Path
+    program_root: Path
+    version_dir: Path
+    api_url: str
+    root_id: tuple[int, int] | None = None
+    global_config: Path | None = None
+    source_root: Path | None = None
+    source_python: Path | None = None
+    hooks_only: bool = False
+
+    @field_validator("root", "program_root", "version_dir", "global_config", "source_root", "source_python")
+    @classmethod
+    def absolute_paths(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("接入和程序路径必须是绝对路径")
+        return value
+
+    @model_validator(mode="after")
+    def paired_source(self) -> AdapterTarget:
+        if bool(self.source_root) != bool(self.source_python):
+            raise ValueError("切回源码时需核验源码目录和系统 Python")
+        if self.host == "cc" and self.global_config is None:
+            raise ValueError("Claude Code 需要已解析的用户 MCP 配置路径")
+        if self.host == "codex" and self.global_config is not None:
+            raise ValueError("Codex 不使用 Claude Code 的配置路径")
+        return self
+
+    @property
+    def materials(self) -> Path:
+        return self.source_root or self.version_dir / "materials"
+
+    @property
+    def provider(self) -> Literal["source", "package"]:
+        return "source" if self.source_root else "package"
+
+
+class AdapterResult(BaseModel):
+    """User-visible outcome only. No previous configuration contents or private file values."""
+
+    model_config = ConfigDict(extra="forbid")
+    host: AdapterHost
+    root: Path
+    ok: bool
+    reason: str = ""
+    message: str = ""
+    provider: Literal["source", "package", "plugin", "other", "none", "unknown"] = "unknown"
+    transport: Literal["stdio", "http", "none", "unknown"] = "unknown"
+    hook_version: str = ""
+    skipped: bool = False
+    changed: bool = False
+    needs_reload: bool = False
+    changes: list[str] = Field(default_factory=list)
+    kept: list[str] = Field(default_factory=list)
+
+
+class AdapterOperation(BaseModel):
+    """Durable recovery intent for a user-initiated multi-folder change."""
+
+    model_config = ConfigDict(extra="forbid")
+    operation: str = Field(min_length=1)
+    action: AdapterAction
+    targets: list[AdapterTarget]
+    skipped: list[AdapterResult] = Field(default_factory=list)
+    touched: int = Field(ge=0, default=0)
+    committed: bool = False
+
+    @model_validator(mode="after")
+    def valid_progress(self) -> AdapterOperation:
+        if self.touched > len(self.targets) or self.committed and self.touched != len(self.targets):
+            raise ValueError("接入记录的执行进度与配置目录数不符")
+        return self
+
+
+class DesktopLogin(BaseModel):
+    """The user's login preference is separate from service readiness and a temporary pause."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    database: Path
+    url: str
+    enabled: bool
+    reason: str = ""
+    message: str = ""
+
+
+class DesktopLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
+class DesktopSelection(BaseModel):
+    """Program files and host adapter target in an explicit operation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    build_id: str = Field(min_length=1)
+    source_root: Path | None = None
+    source_python: Path | None = None
+
+    @model_validator(mode="after")
+    def absolute_source(self) -> DesktopSelection:
+        if self.source_root is None and self.source_python is None:
+            return self
+        if not (self.source_root and self.source_python and self.source_root.is_absolute()
+                and self.source_python.is_absolute()):
+            raise ValueError("源码目录与解释器必须同时提供绝对路径")
+        return self
+
+
+class DesktopRollback(BaseModel):
+    """Program rollback is allowed only against the database layout that worked before the change."""
+
+    model_config = ConfigDict(extra="forbid")
+    program: DesktopSelection
+    database: Path
+    schema_digest: str
+    provider: RuntimeProvider | None = None
+    profiles: list[AdapterTarget] = Field(default_factory=list)
+
+
+class DesktopOperation(BaseModel):
+    """A recoverable explicit change. Host configuration originals stay in their individual receipts."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["update", "switch", "rollback", "repair", "uninstall"]
+    previous: DesktopRollback
+    desired: DesktopSelection
+    service: RuntimeStatus
+    target: RuntimeProvider | None = None
+    connections: AdapterOperation
+    step: Literal["prepare", "stopping", "select", "publish", "finish", "resume"] = "prepare"
+    pending_commands: list[str] = Field(default_factory=list)
+
+
 class ReleaseUpdateStatus(BaseModel):
     """Public release metadata; current_version is the running API version."""
 
@@ -83,6 +317,7 @@ class ReleaseUpdateStatus(BaseModel):
     latest_version: str | None = None
     status: Literal["update_available", "up_to_date", "ahead", "unknown"] = "unknown"
     release_url: str | None = None
+    desktop_downloads: dict[str, str] = Field(default_factory=dict)
     checked_at: float | None = None
     stale: bool = False
     notice: str | None = None
@@ -931,6 +1166,14 @@ class Agent(BaseModel):
     # 从 `codex --version` 取：那报的是 PATH 上的 standalone 二进制，与承载内核实测
     # 不是同一个版本（r5 ⑫ I-CDX-R8(a)）。
     harness_version: str | None = None
+    # Codex 主线程自己的进程所用的 Codex home（它的 hook 上报的绝对路径）。点名唤醒往
+    # 这一份里排队：API 进程环境里的 CODEX_HOME 可以是另一份。旧适配器不报，留空。
+    codex_home_dir: str | None = None
+    # Codex Leader 的本机承载进程。启动标记只用于相等比较，Darwin 用固定的 p_start，
+    # Linux 用从本次开机到进程启动的秒数。
+    # 旧适配器或本机无法确认承载者时，两列均为空。
+    codex_host_pid: int | None = None
+    codex_host_started_at: float | None = None
     # 派工边：把这一行的子 agent 身份接回"是哪一次派工调用叫起来的"。**刻意不加
     # UNIQUE**——三级来源链可能全失落，也可能重名，加了唯一约束会在
     # DISPATCH_EDGE_UNRESOLVED 批量出现时把入库整个打死（r5 §4.3 明令）。
@@ -1236,39 +1479,6 @@ class CrossMessage(BaseModel):
     read_at: datetime | None = None
 
 
-class ScheduledTask(BaseModel):
-    """Scheduled task — periodic automation trigger."""
-
-    id: str = Field(default_factory=_new_id)
-    team_id: str | None = None
-    name: str
-    description: str = ""
-    interval_seconds: int  # minimum 300 (5 min)
-    action_type: str  # create_task / inject_reminder / emit_event
-    action_config: dict[str, Any] = Field(default_factory=dict)
-    enabled: bool = True
-    last_run_at: datetime | None = None
-    next_run_at: datetime = Field(default_factory=utc_now)
-    created_at: datetime = Field(default_factory=utc_now)
-
-
-class WakeSession(BaseModel):
-    """Record of a single wake_agent subprocess execution."""
-
-    id: str = Field(default_factory=_new_id)
-    scheduled_task_id: str
-    agent_name: str
-    team_id: str = ""
-    started_at: datetime = Field(default_factory=utc_now)
-    finished_at: datetime | None = None
-    outcome: str = ""  # completed / skipped_triage / timeout / error / fused / skipped_concurrent
-    triage_result: str = ""
-    stdout_summary: str = ""  # last 500 chars
-    exit_code: int | None = None
-    consecutive_failures: int = 0
-    duration_seconds: float = 0.0
-
-
 class LeaderBriefing(BaseModel):
     """Leader Briefing — pending decision items for user review."""
 
@@ -1384,6 +1594,8 @@ class PendingFacts(BaseModel):
     # default); the API reads this session's files there (aiteam.api.cc_config_scope).
     # "" from Codex and from hooks older than this field.
     config_dir: str = Field(default="", max_length=4096)
+    # Only the calling Codex hook can identify its current installation. Older hooks omit it.
+    codex_home_dir: str = Field(default="", max_length=4096)
     # Renderer the Claude Code session's side forces over the ``tui`` setting
     # (screen-reader or flicker environment variables, the fullscreen crash
     # latch in Claude Code's global config); "" when the settings decide. Decides whether a
@@ -1412,6 +1624,9 @@ class PendingRequest(SurrogateTolerantBody):
     # from hooks older than it, and then per-context entries behave per session.
     context_gen: str = Field(default="", max_length=64)
     facts: PendingFacts = Field(default_factory=PendingFacts)
+    codex_launch: dict[str, Any] | None = None
+    codex_wake_id: str = Field(default="", max_length=36)
+    codex_wake_proof: str = Field(default="", max_length=64)
 
 
 class PendingResponse(BaseModel):
@@ -1422,6 +1637,7 @@ class PendingResponse(BaseModel):
     user_text: str = ""
     model_text: str = ""
     delivery_ids: list[str] = Field(default_factory=list)
+    codex_skip_wake_id: str = ""
 
 
 class Report(BaseModel):
@@ -1596,6 +1812,12 @@ class ChannelMessage(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class WakeChannelMessage(ChannelMessage):
+    """A grouped read supplies the actual recipient, even when a message names several sessions."""
+
+    wake_reader: str
+
+
 class ChannelInboxPage(BaseModel):
     """A read-only inbox page with a scope-bound insertion cursor."""
 
@@ -1613,9 +1835,8 @@ class ChannelReadCursor(BaseModel):
 
     自然键是 (reader, channel, project_id)，故意不设 id。
 
-    reader 是**角色标识**（leader-cc / leader-codex），不是 session_id：会话是一次性的，
-    按 session_id 存水位会让每开一个新会话就把全部历史消息重算成未读。代价是同一
-    harness 的多个会话共享水位，语义为"这台机器上的该端已经看到了"。
+    reader 保存被点到的名字。会话可以一次查清多个名字，接手时每个名字沿用原水位。
+    旧的共享名和任务名也沿用各自的水位。
 
     两条硬语义，改动前先读：
     - **缺水位 == 从头算（epoch），且读路径绝不补写这一行**。行只由显式的推进调用插入。
@@ -1629,6 +1850,370 @@ class ChannelReadCursor(BaseModel):
     channel: str
     project_id: str
     last_read_at: datetime = Field(default_factory=utc_now)
+
+
+class ChannelClaimRejection(enum.StrEnum):
+    """Why a session's declaration of a channel name or task did not take effect."""
+
+    NAME_HELD = "name_held"  # a present session holds the name
+    NAME_UNCONFIRMED = "name_unconfirmed"  # its holder cannot be confirmed gone right now
+    NAME_INVALID = "name_invalid"  # bad format, a shared name, the task- prefix, or a base name
+    TASK_INVALID = "task_invalid"  # no such task in the project, or its 8-character prefix is not unique
+    PROJECT_MISMATCH = "project_mismatch"  # the call named a project the session does not belong to
+
+
+class ChannelPresence(enum.StrEnum):
+    """Whether a session is there right now. Only an absent holder's declared name passes on."""
+
+    PRESENT = "present"
+    UNKNOWN = "unknown"  # cannot be told right now (its registry folder unknown or unreadable)
+    ABSENT = "absent"
+
+
+class ChannelDeclarationState(enum.StrEnum):
+    """Where one observed channel_identity call stands (aiteam.types.ChannelDeclaration)."""
+
+    PENDING = "pending"  # its start was seen, its completion not yet
+    APPLIED = "applied"  # took effect (fields a newer declaration had changed listed in ``superseded``)
+    REJECTED = "rejected"  # did not take effect: ``reason`` and ``problem`` say why
+    SUPERSEDED = "superseded"  # every field it set had been changed by a newer declaration
+    RELEASED = "released"  # on the former holder: its declared name passed on while it was gone
+
+
+# Retired addresses still used by the two installed hooks and by old mail.
+SHARED_NAMES: Mapping[str, HarnessId] = {
+    "leader-cc": HarnessId.CLAUDE_CODE,
+    "leader-codex": HarnessId.CODEX,
+}
+MAX_CHANNEL_TASKS = 20
+
+
+class ChannelSessionIdentity(BaseModel):
+    """Who a main session is on the channels of its project (one row per session).
+
+    A declaration replaces the default address. Old names stay with the session
+    until another holder claims them. Task links have their own event times.
+    Read cursors stay on the original names across renames and transfers.
+    """
+
+    session_id: str
+    harness: HarnessId
+    project_id: str
+    cwd: str = ""
+    base_name: str
+    declared_name: str | None = None
+    old_names: tuple[str, ...] = ()
+    task_ids: tuple[str, ...] = ()
+    task_id: str | None = None
+    name_applied_at: datetime | None = None
+    task_applied_at: datetime | None = None
+    names_told_context: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def name(self) -> str:
+        """The only address accepted for a new mention."""
+        return self.declared_name or self.base_name
+
+    @property
+    def inbox_names(self) -> tuple[str, ...]:
+        """All historical cursor keys currently read by this session, exactly once."""
+        names = (self.name, self.base_name, *self.old_names)
+        tasks = (task_mention(task_id) for task_id in self.task_ids)
+        shared = (name for name, harness in SHARED_NAMES.items() if harness == self.harness)
+        return tuple(dict.fromkeys(key for key in (*names, *tasks, *shared) if key))
+
+
+class ChannelDeclarationDetails(BaseModel):
+    """Values at settlement, before a later rename or task change can supersede them."""
+
+    previous_name: str | None = None
+    new_name: str | None = None
+    takeover_from_old_name: bool = False
+    takeover_unread: int | None = None
+    added_task_ids: tuple[str, ...] = ()
+    dropped_task_ids: tuple[str, ...] = ()
+    task_count: int | None = None
+
+
+class ChannelDeclaration(BaseModel):
+    """One observed channel_identity call of a session: what it asked for, and what came of it.
+
+    ``want_name`` / ``want_task``: None when the call left that part out, "" when it
+    cleared it. ``superseded``: the fields ("name", "task") a newer declaration had
+    already changed, so this call did not set them. ``told_at``: when the outcome
+    went to the session's model (pending and superseded calls are never told).
+    """
+
+    id: str = Field(default_factory=_new_id)
+    session_id: str
+    project_id: str
+    call_id: str | None = None
+    want_name: str | None = None
+    want_task: str | None = None
+    add_tasks: list[str] | None = None
+    drop_tasks: list[str] | None = None
+    details: ChannelDeclarationDetails | None = None
+    want_project: str = ""
+    state: ChannelDeclarationState
+    reason: ChannelClaimRejection | None = None
+    problem: str = ""
+    holder: str = ""
+    from_session_id: str | None = None
+    superseded: str = ""
+    started_at: datetime | None = None
+    settled_at: datetime | None = None
+    told_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+# What a channel name looks like: team:<name>, project:<id> or global. Matched against
+# the whole string (fullmatch): with match() and "$", a trailing newline slipped
+# through. Messages are refused at write time when their channel does not match, and
+# the wake push template checks the name again with the same pattern.
+CHANNEL_NAME_PATTERN = re.compile(r"team:[a-zA-Z0-9_\-]+|project:[a-zA-Z0-9_\-]+|global")
+
+TASK_MENTION_PREFIX = "task-"
+TASK_MENTION_ID_CHARS = 8
+
+
+def task_mention(task_id: str) -> str:
+    """The historical inbox key for mail sent to this task before task mentions were retired."""
+    return f"{TASK_MENTION_PREFIX}{task_id[:TASK_MENTION_ID_CHARS].lower()}"
+
+
+def mention_target(mention: str) -> str:
+    """The name a stored mention points at: at most one leading ``@`` dropped.
+
+    The unread count matches a reader R against the mentions R and @R exactly, so
+    ``@@R`` mentions nobody; every reading of a mention follows the same rule.
+    """
+    return mention.removeprefix("@")
+
+
+# ============================================================
+# Explicit session launches (docs/session-launch-design.md)
+# ============================================================
+
+
+LaunchHost = Literal["claude_code", "codex"]
+LaunchWhere = Literal["auto", "orca", "terminal"]
+LaunchMethod = Literal["orca", "terminal", "manual"]
+LaunchStatus = Literal["preparing", "opened", "manual", "arrived", "failed", "unknown"]
+LaunchSource = Literal["claude", "codex", "local"]
+
+
+class SessionLaunch(BaseModel):
+    """One explicit request for a new, visible session on this machine."""
+
+    id: str = Field(default_factory=new_id)
+    host: LaunchHost
+    cwd: str
+    project_id: str
+    prompt: str
+    where: LaunchWhere = "auto"
+    actual_where: LaunchMethod | None = None
+    account_dir: str = ""
+    model: str = ""
+    task_id: str = ""
+    source: LaunchSource = "local"
+    source_name: str = ""
+    source_session_id: str = ""
+    session_id: str | None = None
+    # `aiteam launch` refuses a status it does not know (cli launch_cmd).
+    status: Annotated[LaunchStatus, CLOSED_VALUES] = "preparing"
+    reason: str = ""
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+    opened_at: datetime | None = None
+    arrived_at: datetime | None = None
+
+
+class LaunchOutcome(BaseModel):
+    """The window command's observation, independent of a later hook arrival."""
+
+    status: Literal["opened", "manual", "failed", "unknown"]
+    actual_where: LaunchMethod | None = None
+    reason: str = ""
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
+# ============================================================
+# Wake push (docs/wake-layer-relocation-design.md §4.7, §6, §7)
+# ============================================================
+
+
+# A submitted Codex wake becomes overdue after this long without confirmation.
+CODEX_SILENCE_SECONDS = 600
+
+
+class WakeSource(enum.StrEnum):
+    """Which caller hands a stored message to the wake push entry (aiteam.api.wake_push.entry)."""
+
+    CHANNEL = "channel"  # send_channel_message
+    LAN = "lan"  # the LAN peer delivery (docs/lan-peer-accounts-design.md §3.11.8), not built yet
+
+
+# The table a ledger row's message id belongs to, by the caller that handed the message over.
+WAKE_MESSAGE_TABLE: Mapping[WakeSource, str] = {WakeSource.CHANNEL: "channel", WakeSource.LAN: "peer"}
+# What a reader shows for a message table it does not know (a row a newer version wrote).
+WAKE_OTHER_MESSAGE_TABLE = "other"
+
+
+class WakeSender(enum.StrEnum):
+    """Who sent a message: the host its request came from, the LAN, or nobody known."""
+
+    CLAUDE = "claude"  # the request carried a Claude Code session header
+    CODEX = "codex"  # the request carried an HTTP MCP session header (Codex)
+    LAN = "lan"  # a peer device, said by the LAN delivery itself
+    UNKNOWN = "unknown"  # no host header: the Dashboard, a script, curl
+
+    @property
+    def harness(self) -> HarnessId | None:
+        """The local host that sent it, or None (the LAN, or unknown)."""
+        return {WakeSender.CLAUDE: HarnessId.CLAUDE_CODE, WakeSender.CODEX: HarnessId.CODEX}.get(self)
+
+
+class WakeStage(enum.StrEnum):
+    """Where a ledger row stands (design §6.4). ``unknown`` is computed when read, never stored."""
+
+    SKIPPED = "skipped"  # judged not to push; ``reason`` says why
+    ATTEMPTED = "attempted"  # reserved, the transport started
+    WRITTEN = "written"  # the transport wrote it (a socket written, codex queue exited 0)
+    FAILED = "failed"  # the transport failed; ``reason`` says how
+    DELIVERED = "delivered"  # the target's turn confirmed the local delivery
+    OBSERVED_TURN = "observed_turn"  # the target started a turn within a minute of the write
+    READ_CONFIRMED = "read_confirmed"  # the target read the channel after the write
+    UNKNOWN = "unknown"  # written long ago with no turn and no read, or reserved and never back
+
+
+class WakeReason(enum.StrEnum):
+    """Why a mention did not wake anyone, as the ledger records it (design §4.7, §6, §7)."""
+
+    NO_PROJECT = "no_project"  # the message belongs to no project
+    NO_HOLDER = "no_holder"  # no session holds the name or declared the task
+    UNKNOWN_SOURCE = "unknown_source"  # the LAN source could not identify the sender
+    SAME_HARNESS = "same_harness"  # every holder runs on the sender's host
+    NO_CANDIDATE = "no_candidate"  # no holder is present
+    AMBIGUOUS = "ambiguous"  # historical multi-holder decision
+    AWAITING_READ = "awaiting_read"  # pushed to that session on that channel, not read since
+    ALREADY_READ = "already_read"  # nothing left unread for the mentioned name there
+    FANOUT_CAP = "fanout_cap"  # the message reached its number of sessions
+    THREAD_PENDING = "thread_pending"  # Codex: a push written to the thread has seen no turn since
+    SWITCHED_OFF = "switched_off"  # the target's switch went off between decision and transport
+    # The target cannot be reached (transport ``unreachable``), or the transport did not send:
+    PLATFORM_UNSUPPORTED = "platform_unsupported"  # not on this platform
+    REGISTRY_MISSING = "registry_missing"  # CC: no record of the session in its config folder now
+    PROTOCOL_MISMATCH = "protocol_mismatch"  # CC: the registry's peerProtocol is not the one the transport speaks
+    API_ANCESTOR = "api_ancestor"  # historical: CC skipped an ancestor of the API process
+    SOCKET_INVALID = "socket_invalid"  # CC: the inbox socket is not the session's, or not a socket of this user
+    CODEX_CLI_MISSING = "codex_cli_missing"  # Codex: no codex executable found
+    CODEX_HOME_UNKNOWN = "codex_home_unknown"  # no live root hook reported this thread's home
+    CODEX_HOME_INVALID = "codex_home_invalid"  # the reported queue location cannot be used
+    CODEX_HOME_CONFLICT = "codex_home_conflict"  # live writer and root hook name different homes
+    CODEX_WINDOW_UNKNOWN = "codex_window_unknown"  # the same window could not be confirmed again
+    QUEUE_INCOMPATIBLE = "queue_incompatible"  # native queue contract could not be confirmed
+    CODEX_PROTOCOL_UNSUPPORTED = "codex_protocol_unsupported"
+    CODEX_WRITE_REJECTED = "codex_write_rejected"
+    CODEX_WRITE_UNCERTAIN = "codex_write_uncertain"
+    CODEX_QUEUE_START_UNCERTAIN = "codex_queue_start_uncertain"
+    CODEX_TARGET_UNAVAILABLE = "codex_target_unavailable"
+    THREAD_INVALID = "thread_invalid"  # Codex: the thread id is not a canonical UUID (queue takes names too)
+    TEMPLATE_INVALID = "template_invalid"  # the template refused its inputs (skipped, nothing sent)
+    # The transport failed (stage ``failed``):
+    TIMEOUT = "timeout"  # no answer within the transport's time limit
+    QUEUE_ERROR = "queue_error"  # Codex: codex queue exited non-zero
+    SOCKET_MISSING = "socket_missing"  # CC: the inbox socket was gone at connect time
+    CONNECT_REFUSED = "connect_refused"  # CC: nothing listens on the inbox socket
+    WRITE_FAILED = "write_failed"  # CC: the connection broke while the frame was written
+    TRANSPORT_ERROR = "transport_error"  # the transport raised; the API log has the traceback
+
+
+class WakeLevel(enum.StrEnum):
+    """Only SOLE is written for new mentions. Other levels describe historical deliveries."""
+
+    SOLE = "sole"  # the only present holder
+    CHANNEL = "channel"  # the latest sender on this channel among them
+    PROJECT = "project"  # the only one of them that sent on any channel of the project lately
+
+
+class WakeUnavailable(enum.StrEnum):
+    """Why wake push cannot run on this API process (design §7)."""
+
+    MULTI_WORKER = "multi_worker"  # several workers: the process lock and switch cache do not hold
+    NON_LOOPBACK = "non_loopback"  # the API listens on more than loopback
+    SYNC_NODE = "sync_node"  # a multi-host sync center or edge
+    PLATFORM_UNSUPPORTED = "platform_unsupported"  # Windows, or a platform the host's transport does not support
+    NO_TRANSPORT = "no_transport"  # no transport for that host in this build (aiteam.api.wake_push.registry)
+    CODEX_CLI_MISSING = "codex_cli_missing"  # no codex executable found (the Codex side only)
+    TRANSPORT_ERROR = "transport_error"  # the transport's own availability check raised
+
+
+class WakeDelivery(BaseModel):
+    """One ledger row: a message's mention of one name or task, and what came of it.
+
+    At most one row per (message table, message id, mention). ``stage`` and
+    ``reason`` are kept as written: a row a newer version wrote may carry a value
+    this one does not list. ``message_source`` names the table ``message_id``
+    belongs to (WAKE_MESSAGE_TABLE). The times: ``decided_at`` the row's decision,
+    ``reserved_at`` when it was counted as an attempt, ``transport_at`` when the
+    transport came back, ``turn_at`` the target's first turn after the write,
+    ``read_at`` its first read of the channel after the write.
+    """
+
+    id: str = Field(default_factory=_new_id)
+    message_id: str
+    message_source: str
+    project_id: str = ""
+    channel: str
+    mention: str
+    kind: str = ""  # name / task / shared
+    sender: str = ""
+    target_harness: str = ""
+    target_session_id: str = ""
+    level: str = ""
+    stage: str
+    reason: str = ""
+    decided_at: datetime = Field(default_factory=utc_now)
+    reserved_at: datetime | None = None
+    transport_at: datetime | None = None
+    target_idle: bool | None = None  # whether the target was idle at the write, when observed
+    body_sent: bool | None = Field(default=None, exclude=True)  # evidence of direct message delivery
+    codex_wake_id: str | None = Field(default=None, exclude=True)  # internal per-transport correlation
+    codex_hint_pending: bool | None = Field(default=None, exclude=True)  # None means no trusted Orca reservation
+    codex_route: str = ""  # empty for legacy delivery, pending until a pointer route is known
+    merged_into: str | None = None  # first message id of the pointer group
+    sender_session_id: str | None = Field(default=None, exclude=True)
+    target_window_id: str | None = Field(default=None, exclude=True)
+    queue_item_id: str | None = None  # native queue id when reported by the Codex CLI
+    turn_at: datetime | None = None
+    read_at: datetime | None = None
+    detail: str = ""  # two conflicting home paths, or a cleaned transport summary (at most 200 characters)
+    channel_acknowledged: bool = Field(default=False, exclude=True)  # read-time projection of the channel cursor
+
+    @property
+    def message_table(self) -> str:
+        """``message_source`` as a reader shows it: a value it does not know is another source."""
+        return self.message_source if self.message_source in WAKE_MESSAGE_TABLE.values() else WAKE_OTHER_MESSAGE_TABLE
+
+
+class WakeBinding(BaseModel):
+    """What a main session did on one channel of a project, for addressing and merging.
+
+    ``read_at`` is the latest completed read on that channel. The old sender
+    selection rule no longer runs, so ``sent_at`` is only read for old bindings.
+    ``wait_until`` and ``wait_call_id`` retain historical values from channel_wait.
+    """
+
+    project_id: str
+    channel: str
+    session_id: str
+    harness: HarnessId
+    sent_at: datetime | None = None
+    read_at: datetime | None = None
+    wait_until: datetime | None = None
+    wait_call_id: str | None = None
 
 
 class EcosystemRepoProfile(BaseModel):
@@ -2145,6 +2730,54 @@ class TeamStatusSummary(BaseModel):
     total_tasks: int = 0
 
 
+class DashboardAgent(BaseModel):
+    """Member fields used by the Dashboard and Agent Live pages.
+
+    The optional context size, window and percentage use the ctx_watermark metric.
+    """
+
+    id: str
+    team_id: str
+    name: str
+    role: str
+    status: AgentStatus
+    origin_node: str
+    session_id: str | None
+    harness: HarnessId | None
+    last_active_at: datetime | None
+    current_task: str | None
+    ctx_pct: float | None
+    ctx_tokens: int | None
+    ctx_window: int | None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def ctx_tier(self) -> str | None:
+        """Reuse tier of ctx_tokens (``ctx_tier_of``); output only."""
+        return ctx_tier_of(self.ctx_tokens)
+
+
+class LiveAgentTeam(BaseModel):
+    """An active team's members for Agent Live."""
+
+    id: str
+    name: str
+    agents: list[DashboardAgent] = Field(default_factory=list)
+
+
+class DashboardTeamSummary(LiveAgentTeam):
+    """One team's contribution to Dashboard counts and cards."""
+
+    project_id: str | None
+    status: TeamStatus
+    origin_node: str
+    agent_count: int
+    hook_agent_count: int
+    active_task_count: int
+    completed_task_count: int
+    total_task_count: int
+
+
 # ============================================================
 # Independent API-equivalent pricing types
 # ============================================================
@@ -2154,6 +2787,17 @@ class TeamStatusSummary(BaseModel):
 # native records stay free text so that a new tier is reported unpriced instead of dropped.
 CodexServiceTier = Literal["standard", "default", "fast", "priority", "ultrafast", "flex", "batch"]
 CODEX_SERVICE_TIERS: frozenset[str] = frozenset(get_args(CodexServiceTier))
+
+
+# An amount of money in an answer: exact, and written out as a plain decimal string, never with
+# an exponent. The format is stated here because the one pydantic derives for Decimal changes
+# with its version, and with it the recorded interface (scripts/check_api_contract.py).
+ExactAmount = Annotated[
+    Decimal,
+    Field(ge=0, allow_inf_nan=False),
+    PlainSerializer(lambda amount: format(amount, "f"), when_used="json",
+                    return_type=Annotated[str, Field(pattern=r"^[0-9]+(\.[0-9]+)?$")]),
+]
 
 
 class PricingRates(BaseModel):
@@ -2339,6 +2983,140 @@ class PricingCatalog(BaseModel):
         return self
 
 
+# Why the last automatic catalog refresh failed. Exception messages are never kept:
+# httpx puts the environment's proxy URL in them, credentials included.
+CatalogRefreshError = Literal[
+    "timeout", "proxy", "connect", "http_status", "http", "too_large",
+    "structure", "rate_jump", "rate_order", "write", "child", "other",
+]
+# The only upstream text a refresh passes on: a model name from the fetched table, and only
+# when it is made of the characters model names use; any other name is not reported.
+REFRESH_MODEL_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+# Why a refresh left a model's table entry out (its bundled records stay): a long-context
+# threshold other than 272k, or long-context rates without an input limit above it.
+CatalogSkipReason = Literal["other_threshold", "contradictory_bands"]
+
+
+# A local catalog file present but not used: unreadable or invalid, or older than the bundled catalog.
+LocalCatalogProblem = Literal["invalid", "superseded"]
+
+
+# How a rate's prices were verified: by a person against OpenAI's pages, or fetched from
+# LiteLLM's public price table and checked by no one (task 79ba5f70). Read from the
+# rate's notes (services.pricing.rate_verification), never stored as a field of its own.
+RateVerification = Literal["manual", "fetched"]
+
+
+class PricingCatalogChoice(BaseModel):
+    """The catalog in use, where it came from, and why a local file present was not used."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    catalog: PricingCatalog
+    origin: Literal["explicit", "env", "local", "bundled"]
+    local_problem: LocalCatalogProblem | None = None
+
+
+class PricingRefreshDiagnostics(BaseModel):
+    """How an automatic catalog refresh ended, or nothing while it has not (task 79ba5f70).
+
+    The one definition of these fields and their constraints: the refresh child
+    replies them (services.pricing_refresh) and the attempt records them
+    (PricingRefreshAttempt), so a reply the parent accepted is always recorded.
+    ``error`` and what it names belong to a failed outcome only. No text of the
+    failure is kept: the code is described where it is shown.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    outcome: Literal["updated", "unchanged", "failed"] | None = None
+    error: CatalogRefreshError | None = None
+    # The model the failed check named.
+    error_model: str | None = Field(default=None, pattern=REFRESH_MODEL_NAME_PATTERN)
+    # The HTTP status of an http_status failure, a label such as "404".
+    error_status: str | None = Field(default=None, pattern=r"^[1-5][0-9]{2}$")
+    # The table's models the refresh left out (their bundled records stay), counted by reason.
+    skipped: dict[CatalogSkipReason, Annotated[int, Field(ge=1)]] = Field(
+        default_factory=dict, json_schema_extra={"dimension": "count"},
+    )
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> PricingRefreshDiagnostics:
+        if (self.outcome == "failed") != (self.error is not None):
+            raise ValueError("a failed refresh names its error, and only a failed one")
+        if self.error_model is not None and self.error is None:
+            raise ValueError("only a failed check names a model")
+        if (self.error == "http_status") != (self.error_status is not None):
+            raise ValueError("an HTTP status belongs to an http_status failure, and always comes with it")
+        if self.skipped and self.outcome is None:
+            raise ValueError("models are left out by a refresh that ended")
+        return self
+
+
+class PricingRefreshAttempt(BaseModel):
+    """One automatic catalog refresh: when it started and how it ended, recorded together.
+
+    Beside ``started_at`` it holds a PricingRefreshDiagnostics field by field (the
+    shape the API serves) and is checked by that model alone: ``outcome`` stays None
+    until the attempt ends (it is under way, or the process ended first).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    started_at: AwareDatetime
+    outcome: Literal["updated", "unchanged", "failed"] | None = None
+    error: CatalogRefreshError | None = None
+    error_model: str | None = None
+    error_status: str | None = None
+    skipped: dict[CatalogSkipReason, int] = Field(default_factory=dict, json_schema_extra={"dimension": "count"})
+
+    @model_validator(mode="after")
+    def validate_diagnostics(self) -> PricingRefreshAttempt:
+        PricingRefreshDiagnostics.model_validate(self.model_dump(exclude={"started_at"}))
+        return self
+
+    @classmethod
+    def ended(cls, started_at: datetime, diagnostics: PricingRefreshDiagnostics) -> PricingRefreshAttempt:
+        """The attempt that started at ``started_at`` and ended as ``diagnostics`` say."""
+        return cls(started_at=started_at, **diagnostics.model_dump())
+
+
+class PricingAutoUpdate(BaseModel):
+    """The automatic catalog refresh: the user's switch and its last attempt (task 79ba5f70).
+
+    Also the stored ``fetch-state.json``. ``last_success_at`` is when the last attempt
+    whose table passed every check ended, whether or not it changed the catalog.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, strict=True)
+    last_attempt: PricingRefreshAttempt | None = None
+    last_success_at: AwareDatetime | None = None
+
+
+class PricingAutoUpdateSwitch(BaseModel):
+    """The body of PUT /api/pricing/auto-update: the switch and nothing else."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True, description="Turn the automatic catalog refresh on (true) or off (false)")
+
+
+class PricingCatalogInUse(BaseModel):
+    """The catalog in use at an account read: version and content, where it came from, and
+    how and when its rates were verified."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(min_length=1)
+    catalog_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    verified_at: AwareDatetime
+    origin: Literal["env", "local", "bundled"]
+    verification: RateVerification
+    local_problem: LocalCatalogProblem | None = None
+
+
 class PricingRequestLine(BaseModel):
     """Observed tokens for one request; input includes both cache categories.
 
@@ -2424,12 +3202,16 @@ class PricingVerificationSignal(BaseModel):
     canonical_model: str | None = Field(min_length=1)
     status: Literal["fresh", "stale", "unverified", "unpriced"]
     verified_at: AwareDatetime | None
+    # Fetched when any rate used was fetched rather than verified by a person; None without a rate.
+    verification: RateVerification | None = None
     missing_price: bool = Field(strict=True)
 
     @model_validator(mode="after")
     def validate_verification_state(self) -> PricingVerificationSignal:
         if (self.status in {"fresh", "stale"}) != (self.verified_at is not None):
             raise ValueError("only age-verified rates may carry a verification timestamp")
+        if (self.status == "unpriced") != (self.verification is None):
+            raise ValueError("every applied rate names how it was verified, and only an applied rate")
         if self.status == "unpriced" and not self.missing_price:
             raise ValueError("unpriced verification signals require a coverage gap")
         return self
@@ -2490,6 +3272,171 @@ class PricingQuoteResponse(BaseModel):
         return self
 
 
+class PricingClaudeRates(BaseModel):
+    """First-party USD per million tokens. Cache writes are priced by retention time."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input: Decimal = Field(gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "usd_per_million"})
+    output: Decimal = Field(gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "usd_per_million"})
+    cache_write_5m: Decimal = Field(gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "usd_per_million"})
+    cache_write_1h: Decimal = Field(gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "usd_per_million"})
+    cache_read: Decimal = Field(gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "usd_per_million"})
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def validate_decimal_source(cls, value: Any) -> Any:
+        return PricingRates.validate_decimal_source(value)
+
+    @field_validator("*")
+    @classmethod
+    def require_exact_picos(cls, value: Decimal) -> Decimal:
+        # One USD per million tokens is 1,000,000 picodollars per token.
+        if 1_000_000 % value.as_integer_ratio()[1]:
+            raise ValueError("a per-million rate must yield whole picodollars per token")
+        return value
+
+
+class PricingClaudeRateRecord(BaseModel):
+    """One speed and inclusive prompt interval, counting both cache reads and writes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str = Field(min_length=1)
+    speed: Literal["standard", "fast"]
+    min_input_tokens: int = Field(strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    max_input_tokens: int | None = Field(
+        strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"},
+    )
+    rates: PricingClaudeRates
+    source_url: str
+    verified_at: AwareDatetime
+    effective_from: AwareDatetime | None = None
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or parsed.netloc != "platform.claude.com":
+            raise ValueError("expected an official Claude Platform HTTPS reference")
+        return value
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> PricingClaudeRateRecord:
+        if self.max_input_tokens is not None and self.max_input_tokens < self.min_input_tokens:
+            raise ValueError("inverted prompt interval")
+        return self
+
+
+class PricingClaudeUnpricedModel(BaseModel):
+    """An observed spelling without a published Claude API rate or an established alias."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    source_url: str
+    verified_at: AwareDatetime
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        return PricingClaudeRateRecord.validate_source_url(value)
+
+
+class PricingClaudeCatalog(BaseModel):
+    """Separate from the OpenAI snapshots stored with Codex amounts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = Field(json_schema_extra={"dimension": "non_numeric"})
+    version: str = Field(min_length=1)
+    currency: Literal["USD"]
+    records: list[PricingClaudeRateRecord]
+    unpriced_models: list[PricingClaudeUnpricedModel]
+    in_use_from: AwareDatetime | None = None
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def validate_schema_version(cls, value: Any) -> Any:
+        return PricingCatalog.validate_schema_version(value)
+
+    @model_validator(mode="after")
+    def validate_coverage(self) -> PricingClaudeCatalog:
+        priced = {record.model for record in self.records}
+        unknown = {entry.model for entry in self.unpriced_models}
+        if priced & unknown or len(unknown) != len(self.unpriced_models):
+            raise ValueError("an unpriced model must be unique and have no rates")
+        groups: dict[tuple[str, str, datetime | None], list[PricingClaudeRateRecord]] = {}
+        for record in self.records:
+            groups.setdefault((record.model, record.speed, record.effective_from), []).append(record)
+        for group in groups.values():
+            group.sort(key=lambda row: row.min_input_tokens)
+            for left, right in zip(group, group[1:]):
+                if left.max_input_tokens is None or left.max_input_tokens >= right.min_input_tokens:
+                    raise ValueError("overlapping prompt intervals")
+        return self
+
+
+class PricingClaudeRequest(BaseModel):
+    """One Claude response. Ordinary input excludes cache reads and both write durations."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str | None
+    speed: str | None = None
+    service_tier: str | None = None
+    bucket_epoch: int | None = Field(default=None, strict=True, ge=0, json_schema_extra={"dimension": "count"})
+    input_tokens: int = Field(strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    output_tokens: int = Field(strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    cache_read_input_tokens: int = Field(
+        strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"},
+    )
+    cache_creation_input_tokens: int = Field(
+        strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"},
+    )
+    ephemeral_5m_input_tokens: int | None = Field(
+        default=None, strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"},
+    )
+    ephemeral_1h_input_tokens: int | None = Field(
+        default=None, strict=True, ge=0, json_schema_extra={"dimension": "token", "metric": "usage_sum"},
+    )
+
+
+class PricingClaudeBucket(BaseModel):
+    """Price of the measured requests for one host session, quarter, model and tier."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    amount_pico_usd: int | None = Field(strict=True, ge=0, json_schema_extra={"dimension": "money_usd"})
+    priced_requests: int = Field(strict=True, ge=0, json_schema_extra={"dimension": "count"})
+
+    @model_validator(mode="after")
+    def require_amount_for_priced_requests(self) -> PricingClaudeBucket:
+        if (self.amount_pico_usd is None) != (self.priced_requests == 0):
+            raise ValueError("a bucket has an amount exactly when it has priced requests")
+        return self
+
+
+class PricingClaudeQuote(BaseModel):
+    """An exact integer amount in trillionths of a US dollar, or an explicit coverage gap."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    amount_pico_usd: int | None = Field(default=None, strict=True, ge=0, json_schema_extra={"dimension": "money_usd"})
+    reason: str | None = Field(default=None, min_length=1)
+    rate_record: PricingClaudeRateRecord | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> PricingClaudeQuote:
+        if self.amount_pico_usd is None:
+            if not self.reason or self.rate_record is not None:
+                raise ValueError("an unpriced request requires a reason and no applied rate")
+        elif self.rate_record is None or self.reason is not None:
+            raise ValueError("a priced request requires its applied rate and no failure reason")
+        return self
+
+
 class PricingAccount(BaseModel):
     """A local account label keyed by a hash, without raw account credentials."""
 
@@ -2515,95 +3462,6 @@ class PricingQuotaSnapshot(BaseModel):
     resets_at: AwareDatetime
     observed_at: AwareDatetime
     source: Literal["codex_app_server", "user_import"]
-
-
-class PricingUsageEntry(BaseModel):
-    """One timestamped request included in an account's declared sample."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    occurred_at: AwareDatetime
-    request: PricingRequestLine
-    model_source: Literal["payload", "matching_turn_context"] | None = None
-    service_tier_source: Literal[
-        "payload", "matching_turn_context", "thread_settings", "session_meta", "standard_assumption",
-        "launch_requested",
-    ] | None = None
-    launch_id: str | None = Field(default=None, max_length=256)
-
-    @model_validator(mode="after")
-    def validate_tier_evidence(self) -> PricingUsageEntry:
-        if self.service_tier_source == "standard_assumption" and self.request.service_tier != "standard":
-            raise ValueError("a missing tier may only be estimated at standard rates")
-        if (self.service_tier_source == "launch_requested") != (self.launch_id is not None):
-            raise ValueError("launch-requested pricing requires exactly its launch reference")
-        return self
-
-
-class PricingUsageBatch(BaseModel):
-    """Sample contents and user coverage confirmation stored as one batch."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    batch_id: str = Field(min_length=1)
-    account_key: str = Field(pattern=r"^[0-9a-f]{64}$")
-    start_snapshot_id: str = Field(min_length=1)
-    end_snapshot_id: str = Field(min_length=1)
-    coverage: Literal["local_only", "account_complete"]
-    coverage_statement: str
-    coverage_confirmed_at: AwareDatetime | None
-    entries: list[PricingUsageEntry] = Field(min_length=1, max_length=1000)
-
-    @model_validator(mode="after")
-    def validate_coverage_confirmation(self) -> PricingUsageBatch:
-        if self.coverage == "account_complete" and (
-            not self.coverage_statement.strip() or self.coverage_confirmed_at is None
-        ):
-            raise ValueError("account_complete requires a coverage statement and confirmation timestamp")
-        if len({entry.request.request_id for entry in self.entries}) != len(self.entries):
-            raise ValueError("request_id must be unique within the account usage batch")
-        return self
-
-
-class PricingAccountEstimate(BaseModel):
-    """Sample pricing and a conditional extrapolation from declared coverage."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    batch_id: str
-    account_key: str = Field(pattern=r"^[0-9a-f]{64}$")
-    start_snapshot_id: str
-    end_snapshot_id: str
-    coverage: Literal["local_only", "account_complete"]
-    coverage_statement: str
-    coverage_confirmed_at: AwareDatetime | None
-    interval_start: AwareDatetime
-    interval_end: AwareDatetime
-    delta_used_percent: Decimal = Field(
-        ge=-100, le=100, allow_inf_nan=False, json_schema_extra={"dimension": "percent"},
-    )
-    quote: PricingQuoteResponse
-    estimated_full_week_usd: Decimal | None = Field(
-        ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
-    )
-    status: Literal["sample_only", "conditional", "unavailable"]
-    reason: str = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_estimate_status(self) -> PricingAccountEstimate:
-        if self.status == "conditional":
-            if (
-                self.estimated_full_week_usd is None
-                or self.coverage != "account_complete"
-                or not self.coverage_statement.strip()
-                or self.coverage_confirmed_at is None
-                or not self.quote.complete
-                or self.delta_used_percent <= 1
-            ):
-                raise ValueError("conditional estimates require confirmed coverage, complete pricing and delta > 1")
-        elif self.estimated_full_week_usd is not None:
-            raise ValueError("non-conditional estimates must not contain a full-week amount")
-        return self
 
 
 class PricingMonitorSettings(BaseModel):
@@ -2717,178 +3575,6 @@ class PlanUsageSnapshot(BaseModel):
         return self
 
 
-class PlanCapacityEstimate(BaseModel):
-    """A single usage-window capacity prediction in native activity tokens."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    account_key: str = Field(pattern=r"^[0-9a-f]{64}$")
-    limit_id: str = Field(min_length=1)
-    window_duration_ms: int = Field(strict=True, gt=0, json_schema_extra={"dimension": "duration_ms"})
-    resets_at: AwareDatetime
-    observed_at: AwareDatetime
-    used_percent: int | None = Field(strict=True, ge=0, le=100, json_schema_extra={"dimension": "percent"})
-    estimated_total_tokens: int | None = Field(
-        strict=True, ge=0, le=9_007_199_254_740_991,
-        json_schema_extra={"dimension": "token", "metric": "native_activity"},
-    )
-    delta_tokens: int | None = Field(
-        strict=True, ge=0, le=9_007_199_254_740_991,
-        json_schema_extra={"dimension": "token", "metric": "native_activity"},
-    )
-    delta_used_percent: int | None = Field(strict=True, ge=0, le=100, json_schema_extra={"dimension": "percent"})
-    start_snapshot_id: str | None
-    end_snapshot_id: str
-    interval_start: AwareDatetime | None
-    status: Literal["estimated", "collecting", "unavailable", "expired"]
-    source: Literal["codex_account_activity", "codex_local_logs"] = "codex_account_activity"
-    reason_code: Literal[
-        "activity_coverage_unknown", "bucket_activity_unattributed", "local_usage_unavailable",
-    ] | None = None
-
-    @model_validator(mode="after")
-    def validate_prediction(self) -> PlanCapacityEstimate:
-        if self.reason_code is not None and self.status != "unavailable":
-            raise ValueError("an unavailable activity reason must not accompany an estimate")
-        if self.reason_code is not None and any(value is not None for value in (
-            self.estimated_total_tokens, self.delta_tokens, self.delta_used_percent,
-            self.start_snapshot_id, self.interval_start,
-        )):
-            raise ValueError("unverified activity coverage must not contain a derived interval")
-        if self.status == "estimated":
-            if (
-                self.estimated_total_tokens is None or self.used_percent is None
-                or self.delta_tokens is None or self.delta_tokens <= 0
-                or self.delta_used_percent is None or self.delta_used_percent <= 0
-                or self.start_snapshot_id is None or self.interval_start is None
-            ):
-                raise ValueError("capacity estimate requires a positive measured interval")
-        elif self.estimated_total_tokens is not None:
-            raise ValueError("unavailable capacity must not contain a predicted total")
-        return self
-
-
-class PricingPlanSample(BaseModel):
-    """Local request prices consumed between two quota observations.
-
-    Entries are the requests first consumed in ``(interval_start, interval_end]``.
-    A request recorded late can have occurred before ``interval_start``; none
-    occurs after ``interval_end``. Cycles still count only requests that
-    occurred after their anchor.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    pricing_mode: Literal["standard_equivalent", "logged_tier", "launch_requested"] = "standard_equivalent"
-    catalog_version: str = Field(min_length=1)
-    catalog_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    interval_start: AwareDatetime
-    interval_end: AwareDatetime
-    entries: list[PricingUsageEntry] = Field(max_length=10000)
-    quotes: list[PricingQuoteResponse] = Field(max_length=10)
-    complete: bool = Field(strict=True)
-
-    @model_validator(mode="after")
-    def validate_sample(self) -> PricingPlanSample:
-        if self.interval_end < self.interval_start:
-            raise ValueError("pricing interval must not run backwards")
-        if any(entry.service_tier_source == "launch_requested" for entry in self.entries) != (
-            self.pricing_mode == "launch_requested"
-        ):
-            raise ValueError("launch-requested entries require an explicit launch-requested pricing mode")
-        requests = {entry.request.request_id: entry.request for entry in self.entries}
-        if len(requests) != len(self.entries):
-            raise ValueError("pricing sample request IDs must be unique")
-        if any(entry.occurred_at > self.interval_end for entry in self.entries):
-            raise ValueError("pricing entries must not occur after interval_end")
-        if self.pricing_mode == "standard_equivalent" and any(
-            request.service_tier not in {"standard", "default"} for request in requests.values()
-        ):
-            raise ValueError("standard equivalent mode requires the standard service tier")
-        items = [item for quote in self.quotes for item in quote.items]
-        if len(items) != len(requests) or {item.request_id for item in items} != requests.keys():
-            raise ValueError("pricing quotes must match each request exactly once")
-        for quote in self.quotes:
-            if not 1 <= len(quote.items) <= 1000:
-                raise ValueError("pricing quote chunks must contain between one and 1000 requests")
-            if quote.catalog_sha256 != self.catalog_sha256 or quote.catalog_version != self.catalog_version:
-                raise ValueError("pricing sample cannot mix catalog versions")
-        for item in items:
-            request = requests[item.request_id]
-            if item.model != request.model or item.service_tier != request.service_tier:
-                raise ValueError("pricing quote identity must match the observed request")
-            if item.rate_record is not None and (
-                item.rate_record.tier != {"default": "standard", "priority": "fast"}.get(
-                    request.service_tier, request.service_tier,
-                ) or item.rate_record.model != item.canonical_model
-                or request.input_tokens < item.rate_record.min_input_tokens
-                or (
-                    item.rate_record.max_input_tokens is not None
-                    and request.input_tokens > item.rate_record.max_input_tokens
-                )
-            ):
-                raise ValueError("pricing rate record must match the model, mode and request context")
-        if self.complete and any(not quote.complete for quote in self.quotes):
-            raise ValueError("an incomplete quote cannot make a complete pricing sample")
-        if self.complete and any(
-            entry.service_tier_source in {"standard_assumption", "launch_requested"} for entry in self.entries
-        ):
-            raise ValueError("assumed service tiers cannot make a complete pricing sample")
-        return self
-
-
-class PricingPlanSnapshot(BaseModel):
-    """Independent monetary evidence linked to a quota snapshot by identity."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    snapshot_id: str = Field(min_length=1)
-    account_key: str = Field(pattern=r"^[0-9a-f]{64}$")
-    limit_id: str = Field(min_length=1)
-    window_duration_ms: int = Field(strict=True, gt=0, json_schema_extra={"dimension": "duration_ms"})
-    resets_at: AwareDatetime
-    observed_at: AwareDatetime
-    used_percent: int = Field(strict=True, ge=0, le=100, json_schema_extra={"dimension": "percent"})
-    source: Literal["codex_local_logs"] = "codex_local_logs"
-    activity_scope: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    activity_binding_at: AwareDatetime | None = None
-    activity_usd: Decimal | None = Field(
-        default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
-    )
-    # Known prices accumulated for prediction; missing evidence contributes zero.
-    prediction_activity_usd: Decimal | None = Field(
-        default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
-    )
-    pricing: PricingPlanSample | None = None
-
-    @field_validator("activity_usd", "prediction_activity_usd", mode="before")
-    @classmethod
-    def validate_decimal_source(cls, value: Any) -> Any:
-        if value is not None and not isinstance(value, (str, Decimal)):
-            raise ValueError("plan values must be decimal strings")
-        return value
-
-    @model_validator(mode="after")
-    def validate_pricing_snapshot(self) -> PricingPlanSnapshot:
-        if self.prediction_activity_usd is not None and self.limit_id != "codex":
-            raise ValueError("prediction values require attributed main-bucket evidence")
-        if (self.activity_scope is None) != (self.activity_binding_at is None):
-            raise ValueError("pricing scope and binding must be supplied together")
-        if self.activity_binding_at is not None and self.activity_binding_at > self.observed_at:
-            raise ValueError("pricing binding must not be later than its observation")
-        if self.pricing is None:
-            if self.activity_usd is not None:
-                raise ValueError("sample values require pricing evidence")
-            return self
-        if self.activity_scope is None or self.activity_binding_at is None:
-            raise ValueError("pricing evidence requires its source binding")
-        if self.pricing.interval_end != self.observed_at or self.pricing.interval_start < self.activity_binding_at:
-            raise ValueError("pricing interval must match the bound allowance observation")
-        if not self.pricing.complete and self.activity_usd is not None:
-            raise ValueError("only complete pricing evidence may carry cumulative values")
-        return self
-
-
 class PricingPlanAnchorReset(BaseModel):
     """Select the latest saved main-bucket observation on the server."""
 
@@ -2920,32 +3606,75 @@ class PricingPlanAnchor(BaseModel):
         return self
 
 
-# A cycle names at most this many unpriced models (sorted); more are counted only.
+class PricingCatalogPeriod(BaseModel):
+    """A price catalog and the moment it came into use here; it stays in use until the next one's."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    in_use_from: AwareDatetime
+    catalog: PricingCatalog
+
+
+class PricingUsageCharge(BaseModel):
+    """What one recorded response costs at API prices, and what that rests on.
+
+    ``priced`` is final. ``provisional`` is an amount at the standard tier of a run whose
+    launch was not looked up yet, or may still be registered, and can correct it once.
+    ``unpriced``: no catalog from the one in use when the response was made to the one of
+    ``catalog_from`` prices it.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    response_id: str = Field(min_length=1, max_length=256)
+    source_id: str | None = None  # the thread its usage counts under; null: only a plan's estimate counts it
+    status: Literal["priced", "provisional", "unpriced"]
+    catalog_from: AwareDatetime
+    model: str | None = None
+    canonical_model: str | None = None
+    service_tier: str | None = None
+    tier_basis: Literal["logged", "requested", "assumed"]
+    amount_usd: Decimal | None = Field(
+        default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
+    )
+    rate_verified_at: AwareDatetime | None = None
+    rate_verification: RateVerification | None = None
+
+    @model_validator(mode="after")
+    def validate_amount(self) -> PricingUsageCharge:
+        rate = (self.amount_usd, self.rate_verified_at, self.rate_verification)
+        if any((value is None) != (self.status == "unpriced") for value in rate):
+            raise ValueError("an amount comes with the rate it rests on, and an unpriced response has neither")
+        return self
+
+
+class PricingPlanCatalogUse(BaseModel):
+    """How many requests of an estimate were priced at one catalog, in use since ``in_use_from``.
+
+    Usage from before the first catalog was noted is priced at that one.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str = Field(min_length=1)
+    catalog_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    in_use_from: AwareDatetime
+    request_count: int = Field(gt=0, strict=True, json_schema_extra={"dimension": "count"})
+
+
+# An estimate names at most this many unpriced models (sorted); more are counted only.
 PRICING_UNPRICED_MODELS_MAX = 20
 
 
 class PricingPlanCapacityEstimate(BaseModel):
-    """Standard API-equivalent plan capacity for one local sample window."""
+    """What a quota window is worth at API prices, extrapolated from the account's recorded usage.
+
+    ``estimated_total_usd`` is ``delta_usd`` (the account's requests since ``interval_start``)
+    over the percentage used since then. It is given only when the logs written since then have
+    been read up to ``observed_at`` and what they hold is priced; otherwise ``reason_code``
+    says what is missing.
+    """
 
     model_config = ConfigDict(extra="forbid")
-
-    price_verification: list[PricingVerificationSignal] = Field(default_factory=list)
-
-    assumed_tier_request_count: int | None = Field(
-        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
-    )
-    requested_tier_request_count: int | None = Field(
-        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
-    )
-    priced_request_count: int | None = Field(
-        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
-    )
-    # Models used in this cycle that the price catalog cannot price: their usage
-    # contributes nothing to the amount, so the page names them instead.
-    unpriced_models: list[str] = Field(default_factory=list, max_length=PRICING_UNPRICED_MODELS_MAX)
-    unpriced_request_count: int | None = Field(
-        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
-    )
 
     account_key: str = Field(pattern=r"^[0-9a-f]{64}$")
     limit_id: str = Field(min_length=1)
@@ -2953,33 +3682,61 @@ class PricingPlanCapacityEstimate(BaseModel):
     resets_at: AwareDatetime
     observed_at: AwareDatetime
     used_percent: int | None = Field(strict=True, ge=0, le=100, json_schema_extra={"dimension": "percent"})
+    status: Literal["estimated", "collecting", "unavailable", "expired"]
+    # local_usage_incomplete: logs are still unread, or requests read from them not priced yet
+    # (pending_*), or how far they were read is unknown. local_usage_unavailable: no log
+    # directory, or nothing of this account in it.
+    reason_code: Literal[
+        "bucket_activity_unattributed", "local_usage_incomplete", "local_usage_unavailable",
+        "pricing_unavailable", "pricing_incomplete",
+    ] | None = None
+    source: Literal["codex_local_logs"] = "codex_local_logs"
     estimated_total_usd: Decimal | None = Field(
-        default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
+        default=None, gt=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
     )
     delta_usd: Decimal | None = Field(
         default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
     )
-    last_estimated_total_usd: Decimal | None = Field(
-        default=None, ge=0, allow_inf_nan=False, json_schema_extra={"dimension": "money_usd"},
-    )
-    last_estimate_observed_at: AwareDatetime | None = None
     delta_used_percent: int | None = Field(
         default=None, strict=True, ge=0, le=100, json_schema_extra={"dimension": "percent"},
     )
+    interval_start: AwareDatetime | None = None
+    # The sample counted from (chosen by the user, or where the percentage last fell);
+    # None when counting from the window's start.
     start_snapshot_id: str | None = None
     end_snapshot_id: str
-    interval_start: AwareDatetime | None = None
-    status: Literal["estimated", "collecting", "unavailable", "expired"]
-    source: Literal["codex_local_logs"] = "codex_local_logs"
+    pending_file_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    pending_bytes: int | None = Field(default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"})
+    pending_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    priced_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    assumed_tier_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    requested_tier_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    # Models used in this interval that no catalog so far prices: their usage
+    # contributes nothing to the amount, so the page names them instead.
+    unpriced_models: list[str] = Field(default_factory=list, max_length=PRICING_UNPRICED_MODELS_MAX)
+    unpriced_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
+    # Usage of the same interval that could not be told to belong to one account; not in delta_usd.
+    unattributed_request_count: int | None = Field(
+        default=None, ge=0, strict=True, json_schema_extra={"dimension": "count"},
+    )
     pricing_mode: Literal["standard_equivalent", "logged_tier", "launch_requested"] | None = None
-    prediction_basis: Literal["cycle_anchor_missing_zero"] | None = None
-    catalog_version: str | None = Field(default=None, min_length=1)
-    catalog_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    reason_code: Literal[
-        "local_usage_unavailable", "bucket_activity_unattributed", "pricing_unavailable", "pricing_incomplete",
-    ] | None = None
+    # The catalogs the priced requests were priced at, each at the one in use when it was made.
+    price_catalogs: list[PricingPlanCatalogUse] = Field(default_factory=list)
+    price_verification: list[PricingVerificationSignal] = Field(default_factory=list)
 
-    @field_validator("estimated_total_usd", "delta_usd", "last_estimated_total_usd", mode="before")
+    @field_validator("estimated_total_usd", "delta_usd", mode="before")
     @classmethod
     def validate_decimal_source(cls, value: Any) -> Any:
         if value is not None and not isinstance(value, (str, Decimal)):
@@ -2988,40 +3745,20 @@ class PricingPlanCapacityEstimate(BaseModel):
 
     @model_validator(mode="after")
     def validate_prediction(self) -> PricingPlanCapacityEstimate:
-        cycle_prediction = self.prediction_basis == "cycle_anchor_missing_zero"
-        metadata = (self.pricing_mode, self.catalog_version, self.catalog_sha256)
-        if any(value is not None for value in metadata) and not all(value is not None for value in metadata):
-            raise ValueError("pricing metadata must be present together")
-        if (self.last_estimated_total_usd is None) != (self.last_estimate_observed_at is None):
-            raise ValueError("previous estimate value and observation time must be present together")
-        if self.last_estimate_observed_at is not None and (
-            self.last_estimate_observed_at > self.observed_at or self.status == "expired"
-            or self.used_percent is None
-            or (not cycle_prediction and not all(value is not None for value in metadata))
+        if bool(self.price_catalogs) != (self.pricing_mode is not None) or (
+            sum(used.request_count for used in self.price_catalogs) != (self.priced_request_count or 0)
         ):
-            raise ValueError("previous estimate requires a current window and matching pricing metadata")
-        if not cycle_prediction and self.last_estimated_total_usd is not None and self.last_estimated_total_usd <= 0:
-            raise ValueError("previous legacy estimates require positive values")
-        if self.reason_code is not None and not (cycle_prediction and self.reason_code in (
-            "pricing_unavailable", "pricing_incomplete", "local_usage_unavailable",
-        )) and (
-            self.status != "unavailable" or any(value is not None for value in (
-                self.estimated_total_usd, self.delta_usd, self.delta_used_percent,
-                self.start_snapshot_id, self.interval_start,
-            ))
-        ):
-            raise ValueError("unavailable pricing cannot contain a derived interval")
+            raise ValueError("every priced request names the catalog it was priced at")
+        if (self.status == "estimated") != (self.estimated_total_usd is not None):
+            raise ValueError("a total is given for an estimated window, and only for one")
         if self.status == "estimated":
-            if (
-                self.estimated_total_usd is None or (not cycle_prediction and self.estimated_total_usd <= 0)
-                or self.delta_usd is None or (not cycle_prediction and self.delta_usd <= 0)
-                or self.delta_used_percent is None or self.delta_used_percent <= 0
-                or self.used_percent is None or self.start_snapshot_id is None or self.interval_start is None
-                or (not cycle_prediction and not all(value is not None for value in metadata))
-            ):
-                raise ValueError("capacity requires positive priced evidence and catalog metadata")
-        elif self.estimated_total_usd is not None:
-            raise ValueError("non-estimated pricing cannot contain total plan values")
+            if not (self.delta_usd and self.delta_used_percent and self.priced_request_count
+                    and self.interval_start is not None):
+                raise ValueError("an estimate requires priced usage over a positive percentage")
+            if self.reason_code not in (None, "pricing_incomplete"):
+                raise ValueError("an estimate requires complete local usage")
+        elif self.delta_usd:
+            raise ValueError("usage without an estimate is not an amount to show")
         if self.status == "expired" and self.used_percent is not None:
             raise ValueError("expired pricing cannot claim a current percentage")
         return self
@@ -3059,6 +3796,321 @@ class UsageBucket(BaseModel):
     cache_creation_tokens: int | None = Field(default=None, strict=True, ge=0)
     cache_read_tokens: int | None = Field(default=None, strict=True, ge=0)
     requests: int = Field(strict=True, ge=1)
+
+
+class UsageImportProject(BaseModel):
+    """An exported project and the local project it currently contributes to, if any."""
+
+    id: str
+    name: str
+    scope_id: str
+    project_id: str | None = None
+
+
+class UsageImportItem(BaseModel):
+    """One computer and what remains of its imports in this ledger."""
+
+    computer_id: str
+    name: str
+    requests: int
+    first_bucket: AwareDatetime | None
+    last_bucket: AwareDatetime | None
+    exported_at: AwareDatetime
+    imported_at: AwareDatetime
+    complete: bool
+    projects: list[UsageImportProject]
+
+
+class UsageImportResult(BaseModel):
+    """Counts on the import surface. Amounts travel only in the downloaded file."""
+
+    computer_id: str
+    name: str
+    added_requests: int
+    existing_requests: int
+
+
+class UsageImportChange(BaseModel):
+    """An optional display name and changes to the remote-to-local project assignments."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: SingleLineText | None = Field(default=None, min_length=1, max_length=255)
+    projects: dict[str, str | None] = Field(default_factory=dict)
+
+
+class UsageSeriesGrain(enum.StrEnum):
+    """How long one step of a usage series is: a local day or a local hour."""
+
+    DAY = "day"
+    HOUR = "hour"
+
+
+# The lengths a series comes in, in steps of its grain.
+USAGE_SERIES_SPANS: dict[UsageSeriesGrain, tuple[int, ...]] = {
+    UsageSeriesGrain.DAY: (7, 30, 90, 365),
+    UsageSeriesGrain.HOUR: (24, 48, 72),
+}
+
+
+class UsageSeriesGrouping(enum.StrEnum):
+    """What a usage series is split by."""
+
+    MODEL = "model"
+    PROJECT = "project"
+    NODE = "node"
+    NONE = "none"
+
+
+# Group keys that name no single model, project or machine. The second is also the
+# project filter's value for usage no project could be found for.
+USAGE_GROUP_OTHER = "other"
+USAGE_UNASSIGNED = "unassigned"
+USAGE_GROUP_ALL = "all"
+
+
+@dataclass(frozen=True)
+class UsageScope:
+    """Whose usage: one project (or ``USAGE_UNASSIGNED``), one machine; None keeps all."""
+
+    project: str | None = None
+    origin: str | None = None
+
+    def keeps(self, project: str | None, origin: str) -> bool:
+        wanted = None if self.project == USAGE_UNASSIGNED else self.project
+        return (self.project is None or project == wanted) and self.origin in (None, origin)
+
+
+@dataclass(frozen=True)
+class SeriesQuery:
+    """The steps and groups asked of a series, and whose usage: one query for both of its answers."""
+
+    grain: UsageSeriesGrain
+    span: int
+    group_by: UsageSeriesGrouping
+    scope: UsageScope
+
+
+class UsageStepState(enum.StrEnum):
+    """What a step without a number means, and whether a number is all of it.
+
+    Only MEASURED may be read as a quantity, zero included: no data is not zero.
+    """
+
+    MEASURED = "measured"  # metered; no values: nothing was used
+    PARTIAL = "partial"  # one host's usage is there, another was active without metering
+    UNMEASURED = "unmeasured"  # active, and none of it metered by the hour
+    NO_RECORD = "no_record"  # before this database's first record
+
+
+class UsageSeriesValue(BaseModel):
+    """One group's ``usage_sum`` in one step of a series: four layers apart, no total.
+
+    A layer no row of the group measured is None, never 0.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_creation_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    requests: int = Field(ge=1)
+
+
+class UsageSeriesMember(BaseModel):
+    """One of the groups folded into ``USAGE_GROUP_OTHER``; key and label as a group has them."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    label: str | None
+    harness: str | None
+    requests: int = Field(ge=1)
+
+
+class UsageSeriesGroup(BaseModel):
+    """A model, project or machine of a series.
+
+    ``color`` is its place in the palette, 1 to 7: the same in every series of a
+    grouping, whatever the filter; None for the groups that name nothing single.
+    ``label`` is None where there is no name to give: an unrecorded model, a project
+    that no longer exists, the machine of rows without an origin. A machine's label is
+    its recorded origin; what to call it is the reader's (dashboard ``lib/nodes.ts``).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    label: str | None = None
+    harness: str | None = None
+    color: int | None = Field(default=None, ge=1, le=7)
+    members: list[UsageSeriesMember] = Field(default_factory=list)
+
+
+class UsageSeriesBucket(BaseModel):
+    """One step of a series: a local day (``YYYY-MM-DD``) or the start of a local hour.
+
+    ``unmeasured`` counts, per host, the sessions and dispatches open in the step whose
+    usage is not metered (an empty key: rows that name no host). ``complete`` is whether
+    the values are all there was: False too for a day filled in afterwards, from the
+    transcripts still there. ``active`` is whether there was usage, or a session or
+    dispatch began or was last active in the step; one merely left open says neither.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    start: str
+    state: UsageStepState
+    complete: bool
+    active: bool
+    values: dict[str, UsageSeriesValue]
+    unmeasured: dict[str, int]
+
+
+class UsageMetering(BaseModel):
+    """Since when a host's usage is metered by the hour, in local days.
+
+    Before ``complete_from`` some of it may be missing. ``backfilled_until`` is the day
+    live metering began, where older usage was filled in afterwards.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    measured_from: str
+    complete_from: str
+    backfilled_until: str | None
+
+
+class UsageSeries(BaseModel):
+    """Usage over time (docs/usage-overview-design.md §5), in the service's local time."""
+
+    model_config = ConfigDict(extra="forbid")
+    metric: Literal["usage_sum"] = "usage_sum"
+    grain: UsageSeriesGrain
+    span: int
+    group_by: UsageSeriesGrouping
+    utc_offset_minutes: int
+    groups: list[UsageSeriesGroup]
+    buckets: list[UsageSeriesBucket]
+    coverage: dict[str, UsageMetering]
+    recorded_from: str | None
+    last_used_at: str | None
+    generated_at: str
+
+
+class PricingUsageTransferRow(BaseModel):
+    """One machine's settled usage and cost for one UTC quarter, model and tier."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    harness: str
+    session: str
+    agent: str | None
+    bucket: int = Field(json_schema_extra={"dimension": "count"})
+    model: str
+    tier: str
+    input_tokens: int | None = Field(json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    output_tokens: int | None = Field(json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    cache_creation_tokens: int | None = Field(json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    cache_read_tokens: int | None = Field(json_schema_extra={"dimension": "token", "metric": "usage_sum"})
+    requests: int = Field(json_schema_extra={"dimension": "count"})
+    amount_pico_usd: int | None = Field(json_schema_extra={"dimension": "money_usd"})
+    priced_requests: int | None = Field(json_schema_extra={"dimension": "count"})
+    assumed_tier_requests: int | None = Field(json_schema_extra={"dimension": "count"})
+    project: int | None = Field(json_schema_extra={"dimension": "count"})
+    measured_at: str
+
+
+class PricingUsageTransferFile(BaseModel):
+    """Fully validated rows and only the header fields needed to install them."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    computer: dict[str, str]
+    exported_at: AwareDatetime
+    first_catalog: dict[str, str] | None
+    claude_first_catalog: dict[str, str] | None = None
+    projects: list[dict[str, str]]
+    rows: list[PricingUsageTransferRow]
+    digest: str
+
+
+class PricingUsageSeriesValue(BaseModel):
+    """What one group's requests in one step come to at API prices.
+
+    ``amount_usd`` is null, never 0, while none of them has an amount; ``unpriced_requests``
+    are not in it. ``assumed_tier_requests`` of the priced ones were taken at the standard tier
+    because their log names none.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    amount_usd: ExactAmount | None = Field(json_schema_extra={"dimension": "money_usd"})
+    priced_requests: int = Field(ge=0, json_schema_extra={"dimension": "count"})
+    unpriced_requests: int = Field(ge=0, json_schema_extra={"dimension": "count"})
+    assumed_tier_requests: int = Field(ge=0, json_schema_extra={"dimension": "count"})
+
+
+class PricingUsageSeriesBucket(BaseModel):
+    """One step, with the start and group keys it has in the usage series.
+
+    ``unpriced`` counts the requests without an amount by model (``PricingUnpricedUsage.key``),
+    whatever the usage is split by.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    start: str
+    values: dict[str, PricingUsageSeriesValue]
+    unpriced: dict[str, int] = Field(json_schema_extra={"dimension": "count"})
+
+
+class PricingUnpricedUsage(BaseModel):
+    """A host's model with requests that have no amount, and how many over the whole series."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    harness: str
+    model: str | None
+    requests: int = Field(ge=1, json_schema_extra={"dimension": "count"})
+
+
+class PricingCatalogVersion(BaseModel):
+    """The current price list for one host with amounts settled here."""
+
+    model_config = ConfigDict(extra="forbid")
+    harness: str
+    version: str
+
+
+class PricingFirstCatalog(BaseModel):
+    """The first price catalog a machine noted, and the local moment it came into use there.
+
+    What that machine used before is priced at it: which prices applied then was not recorded.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    origin: str
+    harness: str = HarnessId.CODEX.value
+    version: str
+    in_use_from: str
+
+
+class PricingUsageSeries(BaseModel):
+    """What usage over time costs at API prices (docs/usage-overview-design.md section 5).
+
+    An equivalent, not a bill. The steps and group keys are those of the usage series asked
+    for with the same parameters. ``unpriced_hosts`` have usage here and no prices yet: not
+    one of their requests, whenever and wherever, has an amount. ``pending_requests`` are all
+    this machine still has to price.
+
+    ``catalog_version`` keeps the local Codex version for older clients.
+    ``catalog_versions`` lists all hosts with a local amount in scope.
+    Each host and computer in ``first_catalogs`` has an amount from before its own
+    first price list. Imported files supply that list, sync does not.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    basis: Literal["api_equivalent"] = "api_equivalent"
+    currency: Literal["USD"] = "USD"
+    buckets: list[PricingUsageSeriesBucket]
+    unpriced: list[PricingUnpricedUsage]
+    unpriced_hosts: list[str]
+    pending_requests: int = Field(ge=0, json_schema_extra={"dimension": "count"})
+    catalog_version: str | None
+    catalog_versions: list[PricingCatalogVersion] = Field(default_factory=list)
+    first_catalogs: list[PricingFirstCatalog]
 
 
 # External exec retains minimal native observations, independently of account billing.
@@ -3322,6 +4374,42 @@ class CodexLaunchTierEvidence(BaseModel):
         return self
 
 
+class CodexUsagePendingResponse(BaseModel):
+    """A recorded response whose session log has not stated its usage window yet.
+
+    The token fields (``native_activity``) only match a later count to this response.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    response_id: str = Field(min_length=1, max_length=256)
+    occurred_at: AwareDatetime
+    input_tokens: int | None = Field(default=None, strict=True, ge=0)
+    output_tokens: int | None = Field(default=None, strict=True, ge=0)
+
+
+class CodexUsageWindow(BaseModel):
+    """One usage window as a session log states it; ``resets_at`` is what tells accounts apart."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    duration_ms: int = Field(strict=True, gt=0, json_schema_extra={"dimension": "duration_ms"})
+    resets_at: AwareDatetime
+
+
+class CodexUsageWindowEvidence(BaseModel):
+    """The usage windows a response was served under, as its own session log states them.
+
+    Each account's window resets at its own moment, so this says whose usage the
+    response is. The log's account name or login is neither read nor stored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    response_id: str = Field(min_length=1, max_length=256)
+    occurred_at: AwareDatetime
+    limit_id: str = Field(min_length=1, max_length=256)
+    primary: CodexUsageWindow | None = None
+    secondary: CodexUsageWindow | None = None
+
+
 class CodexUsageContext(BaseModel):
     """Minimal parse context, with no authentication or conversation content."""
 
@@ -3354,6 +4442,8 @@ class CodexUsageContext(BaseModel):
     # thread level and frozen into the current turn.
     thread_service_tier_present: bool | None = Field(default=None, strict=True)
     service_tier_present: bool | None = Field(default=None, strict=True)
+    # This session's responses no token count has accounted for yet.
+    awaiting_window: list[CodexUsagePendingResponse] = Field(default_factory=list)
 
 
 class CodexUsageObservation(BaseModel):
@@ -3387,7 +4477,7 @@ class CodexUsageObservation(BaseModel):
         "invalid_json", "invalid_schema", "invalid_timestamp", "invalid_tokens",
         "oversized_line", "missing_model", "missing_provider", "missing_response_id", "missing_service_tier",
     ]] = Field(default_factory=list)
-    # Session and tier evidence the prediction projection needs; None on facts
+    # Session and tier evidence for finding a run's requested tier; None on facts
     # saved before these fields existed means unknown.
     provider_evidence_at: AwareDatetime | None = None
     session_child: bool | None = Field(default=None, strict=True)
@@ -3424,6 +4514,24 @@ class CodexUsageSourceCursor(BaseModel):
     context: CodexUsageContext = Field(default_factory=CodexUsageContext)
     status: Literal["caught_up", "partial_tail", "scan_limited"] = "caught_up"
     checked_at: AwareDatetime = Field(default_factory=utc_now)
+    # The file as this scan found it: unchanged since a finished scan, there is nothing to read.
+    source_size: int | None = Field(default=None, ge=0, strict=True)
+    source_mtime_ns: int | None = Field(default=None, strict=True)
+
+
+class CodexUsageCoverage(BaseModel):
+    """How completely this machine's session logs written since a moment have been read.
+
+    ``complete_through``: everything written up to then is recorded; None while files
+    are unread or it is not known. ``sources_found``: whether the Codex home has a log
+    directory at all; None before anyone looked. Not knowing is never zero usage.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    complete_through: AwareDatetime | None = None
+    sources_found: bool | None = Field(default=None, strict=True)
+    pending_files: int = Field(default=0, ge=0, strict=True, json_schema_extra={"dimension": "count"})
+    pending_bytes: int = Field(default=0, ge=0, strict=True)
 
 
 class CodexUsageScanBatch(BaseModel):
@@ -3433,6 +4541,7 @@ class CodexUsageScanBatch(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0, strict=True)
     cursor: CodexUsageSourceCursor
     observations: list[CodexUsageObservation] = Field(default_factory=list)
+    windows: list[CodexUsageWindowEvidence] = Field(default_factory=list)
     bytes_read: int = Field(default=0, ge=0, strict=True)
 
 
@@ -3582,7 +4691,7 @@ class GovernanceScope(NamedTuple):
     ``origins`` None governs every row (standalone: exactly the single-node
     behaviour); otherwise session-face rows are governed only when their
     ``origin_node`` is listed. ``shared`` says whether this node also runs the
-    shared-face governance (meeting expiry, scheduled tasks, task retry), which
+    shared-face governance (meeting expiry, task retry), which
     belongs to the center alone.
     """
 
@@ -3888,8 +4997,6 @@ class FeedbackSubmission(BaseModel):
 # A shared-face write of an edge's own governance: (method, path, JSON body) ->
 # (status, parsed answer): the edge's sync makes it an ordinary operation.
 SharedWriter = Callable[[str, str, dict[str, Any]], Awaitable[tuple[int, Any]]]
-# The due wakes of an edge's sessions, claimed from its center.
-WakeClaimer = Callable[[], Awaitable[list["ScheduledTask"]]]
 
 
 class LinkState(enum.StrEnum):
@@ -4142,7 +5249,8 @@ class SyncConflictStatus(enum.StrEnum):
     """auto: decided by rule and kept on file. pending: no rule could decide (refused
     or aimed at a deleted object); the user decides. flipped: the user had the losing
     value applied after all. superseded: the field was written again after the
-    decision, so flipping it back is no longer offered."""
+    decision, so flipping it back is no longer offered. A conflict met by a retired
+    write stays auto with ``resolved_at`` set: it is never flipped."""
 
     AUTO = "auto"
     PENDING = "pending"
@@ -4199,7 +5307,6 @@ class SyncStatus(BaseModel):
     # The rows this node derives data from and governs (None: every row; aiteam.storage.partition).
     own_origins: list[str] | None = None
     pending_conflicts: int = 0
-    wakes_awaiting_claim: int = 0
     intakes: list[SyncIntakeStatus] = Field(default_factory=list)
     healthy: bool = True
     problems: list[str] = Field(default_factory=list)
@@ -4532,3 +5639,107 @@ class SessionRunsPage(BaseModel):
     total: int = 0
     next_cursor: str | None = None
     complete: bool = True
+
+
+# ============================================================
+# Interface contract between the local service and its clients
+# (docs/shared-local-service-design.md 4.6, 4.8; aiteam.api.contract)
+# ============================================================
+
+
+class ContractWindow(BaseModel):
+    """The interface contracts a service accepts: the one it speaks and the oldest
+    client generation it still serves. Health answers carry it as ``contract``."""
+
+    current: int
+    oldest_client: int
+
+
+class ContractMismatchReason(enum.StrEnum):
+    CLIENT_TOO_OLD = "client_too_old"  # the client's contract is below the window
+    SERVICE_TOO_OLD = "service_too_old"  # the client needs a newer service than this one
+    UNREADABLE = "unreadable"  # a declaration that is not a generation number
+
+
+class ContractMismatch(BaseModel):
+    """The body of a 426 refusal: which side is behind, and the line to show the user.
+
+    ``declared`` and ``needs`` are the client's header values as sent (None when
+    absent); ``update`` names the installation to update.
+    """
+
+    success: Literal[False] = False
+    error: Literal["contract_mismatch"] = "contract_mismatch"
+    reason: ContractMismatchReason
+    update: Literal["client", "service"]
+    detail: str
+    declared: str | None = None
+    needs: str | None = None
+    service_version: str
+    contract: ContractWindow
+    provider: RuntimeSource | None = None
+
+
+# Answers of routes that build a plain dict, declared for the interface check (I44,
+# aiteam.api.contract.declared_answer) in the fields clients of other installations
+# read. The declaration is not enforced on the answer, so none of these routes can fail
+# on its own model; tests hold each answer to it.
+
+
+class HealthAnswer(BaseModel):
+    """/api/health: what a starter, a session start and the data directory migration read."""
+
+    model_config = ConfigDict(extra="allow")
+
+    status: Literal["ok"]
+    version: str
+    data_dir: str
+    data_dir_mode: str
+    cc_config_dir: str
+    schema_generation: int
+    contract: ContractWindow
+    pid: int
+    db_path: str
+    manager: RuntimeManager
+    provider: RuntimeSource | None
+    build_id: str
+    dashboard: bool
+    task_count: int | None = None  # with task_count=1 only
+
+
+class ShutdownAnswer(BaseModel):
+    """/api/system/shutdown, answered before the process exits: an explicit restart
+    reads that it was accepted and the process to wait for."""
+
+    success: Literal[True]
+    message: str
+    pid: int
+
+
+class CodexUnreadHint(BaseModel):
+    """A pointer to unread mentions, handed to a live Codex root with its tool receipt."""
+
+    session_id: str
+    turn_id: str
+    channel: str
+    wake_id: str
+    count: int
+
+
+class HookEventAnswer(BaseModel):
+    """/api/hooks/event, in what the hook clients read back; the rest varies by event.
+
+    A Claude Code redelivery reads ``duplicate`` and ``reason`` (in_flight). A Codex
+    completion is acknowledged by ``completion_recorded`` with its ``tool_call_id`` and
+    ``activity_id``, and a live root may get ``codex_unread_hint``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    status: str | None = None
+    reason: str | None = None
+    duplicate: bool | None = None
+    completion_recorded: bool | None = None
+    tool_call_id: str | None = None
+    activity_id: str | None = None
+    codex_unread_hint: CodexUnreadHint | None = None

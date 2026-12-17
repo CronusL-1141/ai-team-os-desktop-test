@@ -32,8 +32,13 @@ from aiteam.types import (
     AgentDispatch,
     AgentStatus,
     AttributionExclusion,
+    ChannelClaimRejection,
+    ChannelDeclaration,
+    ChannelDeclarationDetails,
+    ChannelDeclarationState,
     ChannelMessage,
     ChannelReadCursor,
+    ChannelSessionIdentity,
     CrossMessage,
     CrossMessageType,
     DataSource,
@@ -79,7 +84,7 @@ from aiteam.types import (
     Project,
     Report,
     ScanProfile,
-    ScheduledTask,
+    SessionLaunch,
     StageTransition,
     Task,
     TaskHorizon,
@@ -88,7 +93,8 @@ from aiteam.types import (
     TaskStatus,
     Team,
     TokenSource,
-    WakeSession,
+    WakeBinding,
+    WakeDelivery,
     WorkflowAgent,
     WorkflowRun,
 )
@@ -335,6 +341,9 @@ class AgentModel(OriginNodeMixin, Base):
     # NULL = 未标注，不等于 claude-code —— 历史行不回填。
     harness: Mapped[str | None] = mapped_column(String(20), nullable=True)
     harness_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    codex_home_dir: Mapped[str | None] = mapped_column(Text, nullable=True)  # types.Agent.codex_home_dir
+    codex_host_pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    codex_host_started_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     # 派工调用 id。**刻意不加 UNIQUE**：来源链可能全失落也可能重名，加唯一约束会在
     # DISPATCH_EDGE_UNRESOLVED 批量出现时把入库打死（r5 §4.3）。别"补齐对称性"。
     dispatch_call_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -384,6 +393,9 @@ class AgentModel(OriginNodeMixin, Base):
             reasoning_output_tokens=self.reasoning_output_tokens,
             harness=HarnessId(self.harness) if self.harness else None,
             harness_version=self.harness_version,
+            codex_home_dir=self.codex_home_dir,
+            codex_host_pid=self.codex_host_pid,
+            codex_host_started_at=self.codex_host_started_at,
             dispatch_call_id=self.dispatch_call_id,
             attribution_exclusion=(
                 AttributionExclusion(self.attribution_exclusion)
@@ -430,6 +442,9 @@ class AgentModel(OriginNodeMixin, Base):
             reasoning_output_tokens=agent.reasoning_output_tokens,
             harness=agent.harness.value if agent.harness else None,
             harness_version=agent.harness_version,
+            codex_home_dir=agent.codex_home_dir,
+            codex_host_pid=agent.codex_host_pid,
+            codex_host_started_at=agent.codex_host_started_at,
             dispatch_call_id=agent.dispatch_call_id,
             attribution_exclusion=(
                 agent.attribution_exclusion.value if agent.attribution_exclusion else None
@@ -877,7 +892,13 @@ class AgentDispatchModel(OriginNodeMixin, Base):
 
 
 class ScheduledTaskModel(OriginNodeMixin, Base):
-    """Scheduled tasks table."""
+    """Scheduled wakes of the retired wake_agent scheduler.
+
+    No route or reaper step reads or writes it any more. The table stays, rows and
+    all, and a new database gets it too, so every database holds the same tables.
+    Still read by the container-team purge (a team with rows here is kept) and
+    carried by the sync like any shared table.
+    """
 
     __tablename__ = "scheduled_tasks"
 
@@ -892,39 +913,6 @@ class ScheduledTaskModel(OriginNodeMixin, Base):
     last_run_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
     next_run_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
-
-    def to_pydantic(self) -> ScheduledTask:
-        """Convert to Pydantic model."""
-        return ScheduledTask(
-            id=self.id,
-            team_id=self.team_id,
-            name=self.name,
-            description=self.description or "",
-            interval_seconds=self.interval_seconds,
-            action_type=self.action_type,
-            action_config=self.action_config or {},
-            enabled=self.enabled,
-            last_run_at=self.last_run_at,
-            next_run_at=self.next_run_at,
-            created_at=self.created_at,
-        )
-
-    @staticmethod
-    def from_pydantic(task: ScheduledTask) -> ScheduledTaskModel:
-        """Create an ORM instance from a Pydantic model."""
-        return ScheduledTaskModel(
-            id=task.id,
-            team_id=task.team_id,
-            name=task.name,
-            description=task.description,
-            interval_seconds=task.interval_seconds,
-            action_type=task.action_type,
-            action_config=task.action_config,
-            enabled=task.enabled,
-            last_run_at=task.last_run_at,
-            next_run_at=task.next_run_at,
-            created_at=task.created_at,
-        )
 
 
 class CrossMessageModel(Base):
@@ -976,7 +964,13 @@ class CrossMessageModel(Base):
 
 
 class WakeSessionModel(OriginNodeMixin, Base):
-    """Wake sessions table — records each wake_agent subprocess execution."""
+    """The ledger of the retired scheduled wakes and fleet dispatches.
+
+    No route or reaper step writes or prunes it any more: the runs it records cannot
+    be measured again. Kept like scheduled_tasks; read by the container-team purge,
+    carried by the sync, and a center never takes in a deletion of it
+    (aiteam.sync.tables.KEPT_ON_DELETE).
+    """
 
     __tablename__ = "wake_sessions"
 
@@ -992,41 +986,6 @@ class WakeSessionModel(OriginNodeMixin, Base):
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duration_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-
-    def to_pydantic(self) -> WakeSession:
-        """Convert to Pydantic model."""
-        return WakeSession(
-            id=self.id,
-            scheduled_task_id=self.scheduled_task_id,
-            agent_name=self.agent_name,
-            team_id=self.team_id or "",
-            started_at=self.started_at,
-            finished_at=self.finished_at,
-            outcome=self.outcome or "",
-            triage_result=self.triage_result or "",
-            stdout_summary=self.stdout_summary or "",
-            exit_code=self.exit_code,
-            consecutive_failures=self.consecutive_failures,
-            duration_seconds=self.duration_seconds,
-        )
-
-    @staticmethod
-    def from_pydantic(ws: WakeSession) -> WakeSessionModel:
-        """Create an ORM instance from a Pydantic model."""
-        return WakeSessionModel(
-            id=ws.id,
-            scheduled_task_id=ws.scheduled_task_id,
-            agent_name=ws.agent_name,
-            team_id=ws.team_id,
-            started_at=ws.started_at,
-            finished_at=ws.finished_at,
-            outcome=ws.outcome,
-            triage_result=ws.triage_result,
-            stdout_summary=ws.stdout_summary,
-            exit_code=ws.exit_code,
-            consecutive_failures=ws.consecutive_failures,
-            duration_seconds=ws.duration_seconds,
-        )
 
 
 class LeaderBriefingModel(OriginNodeMixin, Base):
@@ -1277,6 +1236,258 @@ class ChannelReadCursorModel(OriginNodeMixin, Base):
             project_id=cursor.project_id,
             last_read_at=cursor.last_read_at,
         )
+
+
+class ChannelSessionIdentityModel(Base):
+    """One main session's channel identity in its project (aiteam.types.ChannelSessionIdentity).
+
+    Names and task responsibilities live in separate tables, all local to this machine
+    (aiteam.sync.tables). The legacy task fields are retained for older versions.
+    """
+
+    __tablename__ = "channel_session_identities"
+    __table_args__ = (
+        Index("ix_channel_identities_task", "project_id", "task_id"),
+        Index("ix_channel_identities_harness", "project_id", "harness"),
+    )
+
+    session_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    harness: Mapped[str] = mapped_column(String(16), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    cwd: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    task_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    name_applied_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    task_applied_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    names_told_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+
+    def to_pydantic(
+        self, *, base_name: str, declared_name: str | None,
+        old_names: tuple[str, ...] = (), task_ids: tuple[str, ...] = (),
+    ) -> ChannelSessionIdentity:
+        """Convert with the names and active tasks read from their own tables."""
+        return ChannelSessionIdentity(
+            session_id=self.session_id,
+            harness=HarnessId(self.harness),
+            project_id=self.project_id,
+            cwd=self.cwd or "",
+            base_name=base_name,
+            declared_name=declared_name,
+            old_names=old_names,
+            task_ids=task_ids,
+            task_id=task_ids[0] if task_ids else None,
+            name_applied_at=self.name_applied_at,
+            task_applied_at=self.task_applied_at,
+            names_told_context=self.names_told_context,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
+
+
+_CHANNEL_CURRENT_NAME_KINDS = text("kind IN ('base', 'declared')")
+CHANNEL_CURRENT_NAME_INDEX = Index(
+    "uq_channel_names_current_session_kind", "session_id", "kind", unique=True,
+    sqlite_where=_CHANNEL_CURRENT_NAME_KINDS, postgresql_where=_CHANNEL_CURRENT_NAME_KINDS,
+)
+
+
+class ChannelSessionNameModel(Base):
+    """A channel name's sole holder in a project, including names retained for unread mail."""
+
+    __tablename__ = "channel_session_names"
+    __table_args__ = (CHANNEL_CURRENT_NAME_INDEX,)
+
+    project_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)  # "base" / "declared" / "old"
+    since: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+
+
+class ChannelSessionTaskModel(Base):
+    """A session's latest declaration about a task, retained when it drops the task."""
+
+    __tablename__ = "channel_session_tasks"
+    __table_args__ = (
+        Index("ix_channel_session_tasks_project_task", "project_id", "task_id", "active"),
+    )
+
+    session_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)  # "declared" / "upgrade"
+
+
+class ChannelIdentityDeclarationModel(Base):
+    """One observed channel_identity call (aiteam.types.ChannelDeclaration).
+
+    Three uses in one row: the call's arguments, kept from its start for a completion
+    that arrives without them; its outcome, the trace of names taken and passed on;
+    and whether the outcome was told to the session's model. ``(session_id, call_id)``
+    is unique, so a call is settled once however often its completion arrives. Local
+    to this machine; never in the events table, which other nodes and older versions read.
+    """
+
+    __tablename__ = "channel_identity_declarations"
+    __table_args__ = (
+        Index("uq_channel_declarations_call", "session_id", "call_id", unique=True),
+        Index("ix_channel_declarations_untold", "session_id", "told_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    call_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Kept as given, up to aiteam.api.channel_identity.MAX_ARGUMENT_CHARS.
+    want_name: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    want_task: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    add_tasks: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    drop_tasks: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    want_project: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    problem: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    holder: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    from_session_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    superseded: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    started_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    settled_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    told_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+
+    def to_pydantic(self) -> ChannelDeclaration:
+        """Convert to Pydantic model."""
+        return ChannelDeclaration(
+            id=self.id,
+            session_id=self.session_id,
+            project_id=self.project_id,
+            call_id=self.call_id,
+            want_name=self.want_name,
+            want_task=self.want_task,
+            add_tasks=self.add_tasks,
+            drop_tasks=self.drop_tasks,
+            details=ChannelDeclarationDetails.model_validate(self.details) if self.details is not None else None,
+            want_project=self.want_project or "",
+            state=ChannelDeclarationState(self.state),
+            reason=ChannelClaimRejection(self.reason) if self.reason else None,
+            problem=self.problem or "",
+            holder=self.holder or "",
+            from_session_id=self.from_session_id,
+            superseded=self.superseded or "",
+            started_at=self.started_at,
+            settled_at=self.settled_at,
+            told_at=self.told_at,
+            created_at=self.created_at,
+        )
+
+
+class ChannelWakeBindingModel(Base):
+    """What a main session did on one channel of a project (aiteam.types.WakeBinding).
+
+    Written by the wake push observation (aiteam.api.wake_push.observer) while the
+    session's host has its wake switch on; read by addressing and merging. Local to
+    this machine: the sessions and their hook events are this machine's. Created
+    whole by ``create_all``.
+    """
+
+    __tablename__ = "channel_wake_bindings"
+    __table_args__ = (
+        Index("ix_channel_wake_bindings_sent", "project_id", "channel", "sent_at"),
+        Index("ix_channel_wake_bindings_session", "session_id"),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(100), primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    harness: Mapped[str] = mapped_column(String(16), nullable=False)
+    sent_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    wait_until: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    wait_call_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+
+    def to_pydantic(self) -> WakeBinding:
+        """Convert to Pydantic model."""
+        return WakeBinding(
+            project_id=self.project_id, channel=self.channel, session_id=self.session_id,
+            harness=HarnessId(self.harness), sent_at=self.sent_at, read_at=self.read_at,
+            wait_until=self.wait_until, wait_call_id=self.wait_call_id,
+        )
+
+
+class ChannelWakeDeliveryModel(Base):
+    """The wake push ledger: one row per mention of a message (aiteam.types.WakeDelivery).
+
+    Used for diagnostics, limits, health and proof of delivery at turn observation.
+    ``message_source`` names the
+    table ``message_id`` belongs to, so an older reader never takes a peer message's
+    id for a channel message. Local to this machine. Created whole by ``create_all``.
+    """
+
+    __tablename__ = "channel_wake_deliveries"
+    __table_args__ = (
+        Index("uq_channel_wake_deliveries_mention", "message_source", "message_id", "mention", unique=True),
+        Index("ix_channel_wake_deliveries_target", "target_session_id", "reserved_at"),
+        Index("ix_channel_wake_deliveries_written", "target_harness", "transport_at"),
+        Index("ix_channel_wake_deliveries_decided", "decided_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    message_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False, default="")
+    channel: Mapped[str] = mapped_column(String(100), nullable=False)
+    mention: Mapped[str] = mapped_column(String(100), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    sender: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    target_harness: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    target_session_id: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    level: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    stage: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    decided_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=utc_now)
+    reserved_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    transport_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    target_idle: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    body_sent: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    codex_wake_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    codex_hint_pending: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    codex_route: Mapped[str] = mapped_column(String(16), nullable=False, server_default="")
+    merged_into: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sender_session_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    target_window_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    queue_item_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    turn_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    def to_pydantic(self) -> WakeDelivery:
+        """Convert to Pydantic model."""
+        return WakeDelivery(
+            id=self.id, message_id=self.message_id, message_source=self.message_source,
+            project_id=self.project_id or "", channel=self.channel, mention=self.mention, kind=self.kind or "",
+            sender=self.sender or "", target_harness=self.target_harness or "",
+            target_session_id=self.target_session_id or "", level=self.level or "", stage=self.stage,
+            reason=self.reason or "", decided_at=self.decided_at, reserved_at=self.reserved_at,
+            transport_at=self.transport_at, target_idle=self.target_idle, body_sent=self.body_sent,
+            codex_wake_id=self.codex_wake_id, queue_item_id=self.queue_item_id,
+            codex_hint_pending=self.codex_hint_pending,
+            codex_route=self.codex_route, merged_into=self.merged_into,
+            sender_session_id=self.sender_session_id, target_window_id=self.target_window_id,
+            turn_at=self.turn_at, read_at=self.read_at, detail=self.detail or "",
+        )
+
+
+CODEX_HINT_PENDING_INDEX = Index(
+    "ix_channel_wake_deliveries_codex_hint_pending",
+    ChannelWakeDeliveryModel.target_session_id,
+    ChannelWakeDeliveryModel.project_id,
+    sqlite_where=ChannelWakeDeliveryModel.codex_hint_pending.is_(True),
+)
 
 
 class ReportModel(OriginNodeMixin, Base):
@@ -2748,7 +2959,11 @@ class AccountUsageSnapshotModel(OriginNodeMixin, Base):
 
 
 class AccountUsageBatchModel(OriginNodeMixin, Base):
-    """Immutable request batches that retain their capture evidence."""
+    """No longer read or written: request samples imported by hand between two captures.
+
+    Plan estimates price this machine's own usage journal instead
+    (docs/account-usage-monitor-design.md section 7). Kept, and still synced, for databases that have rows in it.
+    """
 
     __tablename__ = "account_usage_batches"
     __table_args__ = (
@@ -2762,7 +2977,7 @@ class AccountUsageBatchModel(OriginNodeMixin, Base):
 
 
 class AccountUsageRequestModel(Base):
-    """Globally unique request ownership, committed with its account batch."""
+    """No longer read or written: which ``AccountUsageBatchModel`` row had claimed a request."""
 
     __tablename__ = "account_usage_request_dedupe"
 
@@ -2786,7 +3001,7 @@ class AccountUsageMonitorModel(Base):
 
 
 class AccountPlanSnapshotModel(OriginNodeMixin, Base):
-    """Immutable activity-token observations paired with quota snapshots."""
+    """Immutable plan observations paired with quota snapshots; early ones also carry activity tokens."""
 
     __tablename__ = "account_plan_snapshots"
     __table_args__ = (
@@ -2800,7 +3015,7 @@ class AccountPlanSnapshotModel(OriginNodeMixin, Base):
 
 
 class AccountPlanPriceSnapshotModel(OriginNodeMixin, Base):
-    """Independent immutable monetary samples linked to quota snapshot IDs."""
+    """No longer written: the request prices earlier versions sampled with each quota snapshot."""
 
     __tablename__ = "account_plan_price_snapshots"
     __table_args__ = (
@@ -2825,10 +3040,10 @@ class AccountPlanPriceAnchorModel(OriginNodeMixin, Base):
 
 
 class AccountPlanSummaryModel(Base):
-    """Per-window state derived from one account's plan or price snapshots.
+    """No longer read or written: per-window sums once derived from the sampled prices.
 
-    Maintained in the insert transaction and rebuildable from the immutable rows at
-    any time (services/plan_summary.py); never the only copy of anything.
+    Kept for databases that have rows in it; plan estimates add up the usage journal
+    (docs/account-usage-monitor-design.md section 8).
     """
 
     __tablename__ = "account_plan_summaries"
@@ -2840,12 +3055,7 @@ class AccountPlanSummaryModel(Base):
 
 
 class AccountPlanCycleRequestModel(Base):
-    """Request IDs already counted in a window's current price cycle.
-
-    The de-duplication set of ``plan_summary.advance_cycle``; ``kind`` is "auto" for
-    the automatic cycle and "manual" for the one starting at a saved anchor. Derived
-    and rebuildable like the summaries.
-    """
+    """No longer read or written: the requests ``AccountPlanSummaryModel`` had counted."""
 
     __tablename__ = "account_plan_cycle_requests"
 
@@ -2861,7 +3071,7 @@ class AccountPlanCycleRequestModel(Base):
 class CodexUsageObservationModel(OriginNodeMixin, Base):
     """Append-only minimal native usage evidence, independent of predictions.
 
-    ``seq`` is the order in which facts were recorded: the prediction consumes
+    ``seq`` is the order in which facts were recorded: the bucket ledger consumes
     facts by it, so late facts are still consumed once. The other key columns
     copy payload fields for indexed lookups. Existing databases receive these
     columns through ``connection.COLUMNS_TO_ENSURE`` and a payload backfill.
@@ -2875,6 +3085,8 @@ class CodexUsageObservationModel(OriginNodeMixin, Base):
         # Covering: "does this session/source have a ledger fact by then" never reads a payload.
         Index("ix_codex_usage_observations_session_kind_seq", "session_id", "kind", "seq"),
         Index("ix_codex_usage_observations_source_kind_seq", "source_id", "kind", "seq"),
+        # Covering: which sessions counted usage in a period, when none of them recorded responses.
+        Index("ix_codex_usage_observations_counts", "occurred_at", "session_id", sqlite_where=text("kind = 'legacy'")),
     )
 
     observation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -2905,12 +3117,67 @@ class CodexUsageSourceCursorModel(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
 
 
+class PricingCatalogPeriodModel(Base):
+    """Every price catalog that was in use here, from when, and its content (types.PricingCatalogPeriod).
+
+    Append-only. A catalog stays in use until the next row's moment; the same content
+    coming back into use is a new row.
+    """
+
+    __tablename__ = "pricing_catalog_periods"
+
+    in_use_from: Mapped[datetime] = mapped_column(UtcDateTime, primary_key=True)
+    version: Mapped[str] = mapped_column(String(200), nullable=False)
+    catalog_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    origin: Mapped[str] = mapped_column(String(16), nullable=False)  # types.PricingCatalogChoice.origin
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
+class CodexUsageChargeModel(Base):
+    """One row per response this machine's logs recorded: its quota windows and what it costs.
+
+    Entered with the response's fact (``awaiting``), completed with the windows when the
+    log states them, and priced once (aiteam.storage.codex_usage_charges): a ``priced``
+    amount never changes. The window says which account the response counts for. Kept
+    beside the facts, not in them, because facts are never rewritten.
+    """
+
+    __tablename__ = "codex_usage_charges"
+    __table_args__ = (
+        Index("ix_codex_usage_charges_occurred_at", "occurred_at"),
+        # What is still to be priced: a handful of rows, however long the table gets.
+        Index("ix_codex_usage_charges_open", "status", "catalog_from", sqlite_where=text("status != 'priced'")),
+    )
+
+    response_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    # The thread it counts under, as in usage_time_buckets; written with its price. Null then: only
+    # the plan's estimate counts it (codex_usage_rules.charged_thread).
+    source_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    limit_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    primary_window_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    primary_resets_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    secondary_window_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    secondary_resets_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    # "awaiting", then one of types.PricingUsageCharge.status; the columns below follow that type.
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    catalog_from: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    canonical_model: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    service_tier: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    tier_basis: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Millionths of a millionth of a dollar: whole numbers, so that SQL adds them up exactly.
+    amount_pico_usd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rate_verified_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    rate_verification: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+
 class UsageTimeBucketModel(OriginNodeMixin, Base):
     """The time-bucketed usage ledger (types.UsageBucket; docs/usage-overview-design.md §4).
 
-    A ledger, not a cache: once the host deletes a Claude Code transcript, its rows
-    here are the only record of when that usage happened. Nothing deletes or zeroes
-    a row; a writer compares and inserts or overwrites (aiteam.storage.usage_buckets).
+    After the host deletes a Claude Code transcript, its measured rows are the
+    only record of that usage. Writers preserve them (aiteam.storage.usage_buckets).
+    Rows copied from an offline file yield to measurements and can be withdrawn.
     ``source_id`` is the agents row for Claude Code and the thread for Codex.
     ``harness`` and ``project_id`` are copied from the source when written.
     """
@@ -2930,6 +3197,59 @@ class UsageTimeBucketModel(OriginNodeMixin, Base):
     harness: Mapped[str] = mapped_column(String(20), nullable=False)
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     measured_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+
+
+class PricingUsageBucketModel(OriginNodeMixin, Base):
+    """What the priced requests of one usage_time_buckets row cost, under the same key.
+
+    Codex sums can be recovered from codex_usage_charges. Claude amounts are
+    settled from the transcript and can outlive the last copy of that file.
+    ``requests`` there less ``priced_requests`` here is how many have no amount, also
+    where there is no row here. Project and harness are the usage row's.
+    """
+
+    __tablename__ = "pricing_usage_buckets"
+
+    source_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    bucket_epoch: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model: Mapped[str] = mapped_column(String(256), primary_key=True)
+    service_tier: Mapped[str] = mapped_column(String(256), primary_key=True)
+    # 10^-12 dollars, as in codex_usage_charges; null when none of the requests has a price.
+    amount_pico_usd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    priced_requests: Mapped[int] = mapped_column(Integer, nullable=False)
+    assumed_tier_requests: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class UsageSourceAliasModel(Base):
+    """Native transcript IDs for synced agents skipped because another node owns the same member ID.
+
+    The center can receive the corresponding ledger in a different batch. No change
+    to a session or to the sync protocol is needed to recognize the transcript.
+    """
+
+    __tablename__ = "usage_source_aliases"
+
+    upload_node: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    portable_source: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+
+
+class UsageImportModel(Base):
+    """One portable ledger installed here. Project choices survive later files from the same computer."""
+
+    __tablename__ = "usage_imports"
+
+    computer_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    exported_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    imported_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    file_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    first_bucket: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_bucket: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_catalog: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    projects: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class UsageProjectionCursorModel(Base):
@@ -2980,6 +3300,24 @@ class HookEventReceiptModel(Base):
     response: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
+class CcSessionConfigDirModel(Base):
+    """The Claude Code config folder a session of this machine last reported (aiteam.api.cc_config_scope).
+
+    Kept so the API still knows where a session's files are after a restart, before
+    the session reports again. Only read from; local to this machine. A row not seen
+    for 30 days goes when a row is written (``ix_cc_session_config_dirs_seen``).
+    """
+
+    __tablename__ = "cc_session_config_dirs"
+    __table_args__ = (
+        Index("ix_cc_session_config_dirs_seen", "last_seen_at"),
+    )
+
+    session_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    config_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+
+
 class ExternalExecInvocationModel(OriginNodeMixin, Base):
     """Minimal exec receipts and replay progress; no conversation or credentials."""
     __tablename__ = "external_exec_invocations"
@@ -3004,6 +3342,41 @@ class CodexExecLaunchModel(OriginNodeMixin, Base):
     output_path_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     output_file_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class SessionLaunchModel(Base):
+    """This machine's records of explicitly requested, visible sessions."""
+
+    __tablename__ = "session_launches"
+    __table_args__ = (
+        Index("ix_session_launches_created", "created_at"),
+        Index("ix_session_launches_project_created", "project_id", "created_at"),
+        Index("ix_session_launches_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    host: Mapped[str] = mapped_column(String(16), nullable=False)
+    cwd: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    where: Mapped[str] = mapped_column(String(16), nullable=False)
+    actual_where: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    account_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    task_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_name: Mapped[str] = mapped_column(Text, nullable=False)
+    source_session_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(256), nullable=True, unique=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
+    opened_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    arrived_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+
+    def to_pydantic(self) -> SessionLaunch:
+        return SessionLaunch.model_validate(self, from_attributes=True)
 
 
 # ============================================================

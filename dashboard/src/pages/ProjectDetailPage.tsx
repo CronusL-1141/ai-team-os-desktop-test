@@ -1,8 +1,9 @@
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
+import { SessionLaunchButton } from '@/components/session-launch/SessionLaunchButton';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { EcosystemSettingsPanel } from '@/components/ecosystem/EcosystemSettingsPanel';
 import {
@@ -29,6 +30,7 @@ import { teamWfId } from '@/components/projects/sessionTeam';
 import { agentKindLabel, readableAgentName } from '@/lib/agentPresentation';
 import { LiveIndicator } from '@/components/shared/LiveIndicator';
 import { ContextWatermarkBar } from '@/components/shared/ContextWatermarkBar';
+import { UsageOverview } from '@/components/usage-overview/UsageOverview';
 import { useT } from '@/i18n';
 import { formatDate, formatDateTime } from '@/lib/datetime';
 
@@ -297,6 +299,9 @@ function WorktreeCard({ worktrees }: { worktrees: SummaryWorktree[] | null | und
 export function ProjectDetailPage() {
   const t = useT();
   const { projectId } = useParams<{ projectId: string }>();
+  const [search, setSearch] = useSearchParams();
+  const tab = search.get('tab');
+  const activeTab = tab === 'usage' || tab === 'ecosystem' ? tab : 'teams';
   const { data: projectData, isLoading: projectLoading, error: projectError } = useProject(projectId ?? '');
   const { data: teamsData } = useTeams();
   const { data: projSummary, isLoading: summaryLoading, error: summaryError } = useProjectSummary(projectId ?? '');
@@ -351,9 +356,12 @@ export function ProjectDetailPage() {
       {/* Project Info */}
       <Card>
         <CardHeader>
-          <div className="flex items-center gap-3">
-            <Info className="h-5 w-5 text-muted-foreground" />
-            <CardTitle>{project.name}</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <Info className="size-5 shrink-0 text-muted-foreground" />
+              <CardTitle className="break-words">{project.name}</CardTitle>
+            </div>
+            <SessionLaunchButton key={project.id} cwd={project.root_path} />
           </div>
         </CardHeader>
         <CardContent>
@@ -388,10 +396,16 @@ export function ProjectDetailPage() {
         </CardContent>
       </Card>
 
-      {/* Tabs: 团队总览 / Ecosystem 设置 */}
-      <Tabs defaultValue="teams">
+      {/* Tabs: 团队总览 / 用量 / Ecosystem 设置 */}
+      <Tabs value={activeTab} onValueChange={(value) => setSearch((previous) => {
+        const next = new URLSearchParams(previous);
+        if (value === 'teams') next.delete('tab');
+        else next.set('tab', value);
+        return next;
+      }, { replace: true })}>
         <TabsList variant="line" className="gap-3">
           <TabsTrigger value="teams">{t.projectDetail.tabTeams}</TabsTrigger>
+          <TabsTrigger value="usage">{t.projectDetail.tabUsage}</TabsTrigger>
           <TabsTrigger value="ecosystem">{t.projectDetail.tabEcosystem}</TabsTrigger>
         </TabsList>
 
@@ -429,6 +443,17 @@ export function ProjectDetailPage() {
 
           {/* Completed Teams */}
           {projectId && <ProjectHistory projectId={projectId} sessions={sessionOwners} />}
+        </TabsContent>
+
+        <TabsContent value="usage" className="mt-4">
+          <UsageOverview
+            project={project.id}
+            heading={(
+              <Link to={`/usage/overview?project=${project.id}`} className="text-sm text-primary underline underline-offset-2">
+                {t.usageOverview.openPage}
+              </Link>
+            )}
+          />
         </TabsContent>
 
         <TabsContent value="ecosystem" className="mt-4">

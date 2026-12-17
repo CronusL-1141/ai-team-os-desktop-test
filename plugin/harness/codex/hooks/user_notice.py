@@ -9,7 +9,7 @@ field whitelist (Codex rejects the whole document when it meets a field it
 does not know). ``scripts/check_user_notice_exit.py`` (I22) fails the build
 when another hook writes ``systemMessage`` or user-facing wording itself.
 
-Two sources feed it:
+The notice sources are:
 
 * ``fetch_pending`` asks the OS API (``POST /api/notices/pending``) which
   ledger notices this exit should show. The API renders them; this file only
@@ -21,6 +21,8 @@ Two sources feed it:
   down" or still starting. Its texts are a verbatim copy of the API catalog's
   local entries; ``tests/unit/hooks/test_user_notice_catalog_parity.py``
   compares the two.
+* A service can refuse the interface before a notice fetch reaches the ledger.
+  Its repair guidance is rendered and deduplicated here as well.
 
 Blocks follow what Claude Code 2.1.281 shows. A PreToolUse block always appears
 as one red "PreToolUse:<tool> hook error: <reason>" line, whatever the output
@@ -59,6 +61,7 @@ except ImportError:  # Windows: no flock, the session record is written without 
 
 PREFIX = "[AI Team OS] "
 MAX_COLUMNS = 160
+CONTRACT_REFUSED = "contract_refused"
 
 # Test seam: a non-empty value replaces the OS data directory. Hooks never set it.
 STATE_DIR_OVERRIDE = ""
@@ -105,11 +108,11 @@ _ROTATE_BYTES = 1024 * 1024
 _IMPORT_MAX_RECORDS = 200
 _IMPORT_MAX_BYTES = 256 * 1024
 _IMPORTED_KINDS = frozenset({"emitted", "local_notice", "consent", "notice_dismiss"})
-# Immediate lines (branch switched, a held turn end): one per key per session,
-# and at most this many per session; beyond it they are recorded but not shown.
-# A PreToolUse block reason is not one of them: the host shows a reason with
-# every block, so emit_block states it every time.
-_IMMEDIATE_IDS = frozenset({"branch_switched", "blocked_turn_end"})
+# Immediate lines (branch switched): one per key per session, and at most this
+# many per session; beyond it they are recorded but not shown. A PreToolUse block
+# reason is not one of them: the host shows a reason with every block, so
+# emit_block states it every time.
+_IMMEDIATE_IDS = frozenset({"branch_switched"})
 _IMMEDIATE_SESSION_CAP = 5
 # Install state older than this is a killed attempt, not one in progress.
 INSTALL_STALE_S = 300
@@ -628,6 +631,8 @@ LOCAL_CATALOG = {
             },
         },
     },
+    # Retired in v1.19.0 (E22) with the Stop guard: nothing emits it. Kept verbatim with
+    # the API catalog entry, which still renders rows recorded before.
     "blocked_turn_end": {
         "kind": "blocked",
         "frame": "raw",
@@ -643,16 +648,10 @@ LOCAL_CATALOG = {
                     ),
                 },
                 "model": {
-                    "zh": (
-                        "后台还有 {n} 项在运行，{assistant} 继续等待：{assistant} 需以后台任务方式运行 bash "
-                        "scripts/os-watch.sh <session_id> <team_id> 武装 watcher 后再停，或回复用户后收工；"
-                        "用户说「停」即结束。"
-                    ),
+                    "zh": "后台还有 {n} 项在运行，{assistant} 继续等待；用户说「停」即结束。",
                     "en": (
-                        "{n} background {n?task is|tasks are} still running, so {assistant} keeps waiting: "
-                        "{assistant} should arm a watcher with bash scripts/os-watch.sh <session_id> <team_id> as "
-                        "a background task before stopping, or reply to the user and stop. The user can say "
-                        "\"stop\" to end."
+                        "{n} background {n?task is|tasks are} still running, so {assistant} keeps waiting. "
+                        "The user can say \"stop\" to end."
                     ),
                 },
             },
@@ -922,6 +921,7 @@ def _core():
 
     Loaded on first use, not at import: this module must stay importable on
     interpreters too old for hook_core (``auto_install`` explains them).
+    Cache only a completed load so parallel notice and briefing requests see no partial module.
     """
     module = sys.modules.get("hook_core")
     if module is not None:
@@ -930,12 +930,10 @@ def _core():
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook_core.py")
         spec = importlib.util.spec_from_file_location("hook_core", path)
         module = importlib.util.module_from_spec(spec)
-        sys.modules["hook_core"] = module
         spec.loader.exec_module(module)
-        return module
     except Exception:
-        sys.modules.pop("hook_core", None)
         return None
+    return sys.modules.setdefault("hook_core", module)
 
 
 def _path_core():
@@ -969,6 +967,16 @@ def _reported_config_dir() -> str:
         return str(cc_config_dir())
     except OSError:
         return ""
+
+
+def _reported_codex_home() -> str:
+    """Use the same home as this invocation's Codex observation, even after a resume."""
+    try:
+        home = _path_core().codex_home(self_locate=True).absolute()
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return ""
+    value = str(home)
+    return value if len(value) <= 4096 else ""
 
 
 # The notices go out without hook_core too (E01 included), so this module keeps one
@@ -1214,10 +1222,12 @@ class Emitted(int):
     "failed" (the document could not be written)."""
 
     state: str
+    user_lines: tuple[str, ...]
 
-    def __new__(cls, chars: int, state: str) -> Emitted:
+    def __new__(cls, chars: int, state: str, user_lines: tuple[str, ...] = ()) -> Emitted:
         value = super().__new__(cls, chars)
         value.state = state
+        value.user_lines = user_lines
         return value
 
     @property
@@ -1227,7 +1237,8 @@ class Emitted(int):
 
 
 def emit(host: str, event: str, *, user_text: str = "", model_text: str = "",
-         extra: dict | None = None, delivery_ids: list | tuple | None = None) -> Emitted:
+         extra: dict | None = None, delivery_ids: list | tuple | None = None,
+         local_notices: tuple[LocalNotice | None, ...] = ()) -> Emitted:
     """Write this hook's one stdout JSON document. Nothing at all when there is nothing to say.
 
     Invalid user lines are dropped (with a stderr diagnostic), never raised. When
@@ -1237,9 +1248,11 @@ def emit(host: str, event: str, *, user_text: str = "", model_text: str = "",
     """
     global _WROTE_DOCUMENT
     try:
+        # A parallel startup may have displayed this line while this one was fetching.
+        local = [item for item in local_notices if item is not None and not item.seen(host)]
         kept = []
         dropped = 0
-        for line in (user_text or "").split("\n"):
+        for line in [*(item.line for item in local), *(user_text or "").split("\n")]:
             if not line:
                 continue
             if host == "codex":
@@ -1284,6 +1297,8 @@ def emit(host: str, event: str, *, user_text: str = "", model_text: str = "",
             if kept:
                 if "systemMessage" in allowed:
                     doc["systemMessage"] = "\n".join(kept)
+                    notes = [item.note for item in local if item.line in kept]
+                    model_text = "\n".join(filter(None, [*notes, model_text]))
                 else:
                     _diag(f"{event} shows no user lines; dropped {len(kept)}")
             if model_text:
@@ -1324,16 +1339,21 @@ def emit(host: str, event: str, *, user_text: str = "", model_text: str = "",
             sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
         except Exception:
             pass
-        sys.stdout.write(data)
+        if sys.stdout.write(data) != len(data):
+            raise OSError("incomplete hook output")
         sys.stdout.flush()
         _WROTE_DOCUMENT = True
+        written = tuple(doc.get("systemMessage", "").splitlines())
+        for item in local:
+            if item.line in written:
+                item.record(host, displayed=True)
         delivered = bool(kept) and not dropped
         if host == "codex" and delivery_ids and len(delivery_ids) > 1:
             delivered = False
             _diag("codex multiple delivery ids are ambiguous; not recorded as emitted")
         if delivery_ids and delivered:
             record_local(host, "emitted", delivery_ids=[str(i) for i in delivery_ids][:50], event=event)
-        return Emitted(len(data), "written")
+        return Emitted(len(data), "written", written)
     except Exception as exc:  # a notice must never break its hook
         _diag(f"emit failed: {exc}")
         return Emitted(0, "failed")
@@ -1477,26 +1497,55 @@ def _local_params(catalog_id: str, params: dict) -> dict:
     }
 
 
-def claim_local(catalog_id: str, params: dict, *, host: str, session_id: str, cwd: str,
-                event: str, key: str, variant: str = "", events=None,
-                immediate: bool = False, reliable: bool = True) -> tuple[str, str] | None:
-    """Render a local entry once per session and record it; None means stay silent."""
+class LocalNotice(NamedTuple):
+    """A rendered line and its receipt, still pending until the user line is written."""
+
+    line: str
+    note: str
+    fields: dict
+
+    def seen(self, host: str) -> bool:
+        return seen_local(host, self.fields["session_id"], self.fields["key"])
+
+    def record(self, host: str, *, displayed: bool) -> None:
+        record_local(host, "local_notice", displayed=displayed, **self.fields)
+
+
+def prepare_local(catalog_id: str, params: dict, *, host: str, session_id: str, cwd: str,
+                  event: str, key: str, variant: str = "", reliable: bool = True) -> LocalNotice | None:
+    """Render without claiming. The output that chooses the line handles deduplication."""
     try:
-        if seen_local(host, session_id, key, events=events):
-            return None
         clean = _local_params(catalog_id, params)
-        displayed = not (immediate and _immediate_shown(host, session_id) >= _IMMEDIATE_SESSION_CAP)
         language = resolve_language_local(host, cwd)
         entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") if host == "cc" else ""
         line, note = render_local(catalog_id, clean, host=host, language=language, variant=variant,
                                   entrypoint=entrypoint, reliable=reliable)
-        record_local(host, "local_notice", catalog_id=catalog_id, key=key, variant=variant,
-                     params=clean, session_id=session_id, event=event, displayed=displayed,
-                     language=language)
-        return (line, note) if displayed else None
+        return LocalNotice(line, note, {
+            "catalog_id": catalog_id, "key": key, "variant": variant, "params": clean,
+            "session_id": session_id, "event": event, "language": language,
+        })
     except Exception as exc:
         _diag(f"local notice {catalog_id} not rendered: {exc}")
         return None
+
+
+def claim_local(catalog_id: str, params: dict, *, host: str, session_id: str, cwd: str,
+                event: str, key: str, variant: str = "", events=None,
+                immediate: bool = False, reliable: bool = True) -> tuple[str, str] | None:
+    """Claim a local entry immediately, including the existing cap for immediate actions."""
+    try:
+        if seen_local(host, session_id, key, events=events):
+            return None
+        displayed = not immediate or _immediate_shown(host, session_id) < _IMMEDIATE_SESSION_CAP
+    except Exception as exc:
+        _diag(f"local notice {catalog_id} not claimed: {exc}")
+        return None
+    item = prepare_local(catalog_id, params, host=host, session_id=session_id, cwd=cwd, event=event,
+                         key=key, variant=variant, reliable=reliable)
+    if item is None:
+        return None
+    item.record(host, displayed=displayed)
+    return (item.line, item.note) if displayed else None
 
 
 def clear_local(host: str, key: str) -> None:
@@ -1513,16 +1562,6 @@ def block_key(catalog_id: str, params: dict, session_id: str, variant: str = "")
     if catalog_id == "blocked_foreign_branch":
         return f"blocked_foreign_branch:{session_id}:{params.get('branch', '')}"
     return f"{catalog_id}:{session_id}:{variant}"
-
-
-def local_model_note(catalog_id: str, params: dict, *, host: str, cwd: str, variant: str = "") -> str:
-    """A local entry's model note in the session's language, without claiming or recording it."""
-    try:
-        return render_local(catalog_id, _local_params(catalog_id, params), host=host,
-                            language=resolve_language_local(host, cwd), variant=variant)[1]
-    except Exception as exc:
-        _diag(f"local note {catalog_id} not rendered: {exc}")
-        return ""
 
 
 def emit_block(catalog_id: str, params: dict, *, session_id: str, cwd: str,
@@ -1738,6 +1777,18 @@ class Record(NamedTuple):
     brief_misses: int = 0
     hold_until: float | None = None
     busy: dict | None = None
+    contract_notices: dict[str, str] | None = None
+
+    def refused(self, installation: str, key: str) -> bool:
+        return (self.contract_notices or {}).get(installation) == key
+
+    def with_refusal(self, installation: str, key: str | None) -> Record:
+        notices = dict(self.contract_notices or {})
+        if key:
+            notices[installation] = key
+        else:
+            notices.pop(installation, None)
+        return self._replace(contract_notices=notices or None)
 
 
 def _number(value: object) -> float | None:
@@ -1772,22 +1823,27 @@ def _parse_record(data: object, session_id: str) -> Record:
     if gen is None or data.get("v") != BRIEF_RECORD_VERSION or data.get("session_id") != session_id:
         return Record(False, gen or 0)
     misses = data.get("misses") if isinstance(data.get("misses"), dict) else {}
+    notices = data.get("contract_notices")
     return Record(
         True, gen, _number(data.get("at")), _text_or_none(data.get("project")),
         _text_or_none(data.get("memories")), data.get("recheck") is True, _start_entry(data.get("start")),
         _integer(data.get("compacting")), max(_integer(misses.get("ledger")) or 0, 0),
         max(_integer(misses.get("brief")) or 0, 0), _number(data.get("hold_until")), _busy_entry(data.get("busy")),
+        {k: v for k, v in notices.items() if isinstance(v, str)} if isinstance(notices, dict) else None,
     )
 
 
 def _record_json(record: Record, session_id: str) -> dict:
-    return {
+    data = {
         "v": BRIEF_RECORD_VERSION, "session_id": session_id, "gen": record.gen, "at": record.at,
         "project": record.project, "memories": record.memories, "recheck": record.recheck,
         "start": record.start, "compacting": record.compacting,
         "misses": {"ledger": record.ledger_misses, "brief": record.brief_misses},
         "hold_until": record.hold_until, "busy": record.busy,
     }
+    if record.contract_notices:
+        data["contract_notices"] = record.contract_notices
+    return data
 
 
 def _opened(record: Record, now: float) -> Record:
@@ -2183,7 +2239,7 @@ def settle(host: str, event: str, opening: Opening, fetched: Fetched, plan: Plan
                 return record._replace(start=None)
             return record
         if not prompt and start["source"] == event and start["at"] == opening.t0:
-            starting = not fetched.located and (event in STARTING_SOURCES or (
+            starting = fetched.ledger != CONTRACT_REFUSED and not fetched.located and (event in STARTING_SOURCES or (
                 host == "cc" and event in ("clear", "compact") and fetched.listening))
             return record._replace(start=dict(start, starting=starting))
         return record
@@ -2204,6 +2260,8 @@ def settle(host: str, event: str, opening: Opening, fetched: Fetched, plan: Plan
     def misses_part(record: Record) -> Record:
         if fetched.ledger == FETCHED:
             record = record._replace(ledger_misses=0)
+            if record.contract_notices:
+                record = record.with_refusal(_contract_installation(host), None)
         elif prompt and fetched.ledger == ERROR:
             record = record._replace(ledger_misses=record.ledger_misses + 1)
         if fetched.brief == FETCHED:
@@ -2338,7 +2396,7 @@ def release_dispatch_hint(marker: Path) -> None:
 class Pending:
     """What the ledger wants this exit to show."""
 
-    __slots__ = ("language", "user_text", "model_text", "delivery_ids", "project_id")
+    __slots__ = ("language", "user_text", "model_text", "delivery_ids", "project_id", "codex_skip_wake_id")
 
     def __init__(self, language: str, user_text: str, model_text: str, delivery_ids: list,
                  project_id: str = "") -> None:
@@ -2347,6 +2405,135 @@ class Pending:
         self.model_text = model_text
         self.delivery_ids = delivery_ids
         self.project_id = project_id
+        self.codex_skip_wake_id = ""
+
+
+class ContractRefusal(NamedTuple):
+    """Repair guidance from a service that refused before running the route."""
+
+    update: str
+    detail: str
+    version: str
+    provider: str
+    generation: int | None
+
+
+def read_contract_refusal(error: BaseException | None) -> ContractRefusal | None:
+    """Read the existing contract refusal without consuming other HTTP errors."""
+    import http.client
+    import urllib.error
+
+    if not isinstance(error, urllib.error.HTTPError):
+        return None
+    core = _core()
+    if core is None or error.code != core.CONTRACT_REFUSED_STATUS:
+        return None
+    try:
+        with error:
+            raw = error.read(65_537)
+    except (OSError, http.client.HTTPException) as exc:
+        _diag(f"contract refusal not read: {exc}")
+        return None
+    detail = core.contract_refusal(error.code, raw) if len(raw) <= 65_536 else None
+    if detail is None:
+        return None
+    document = json.loads(raw)
+    update = document.get("update")
+    if update not in ("client", "service"):
+        reason = document.get("reason")
+        update = "service" if reason == "service_too_old" else ""
+        if reason in ("client_too_old", "unreadable"):
+            update = "client"
+    guidance = ""
+    original = document.get("detail")
+    if isinstance(original, str) and original.strip():
+        # Preserve the spaces inside a quoted path or update command.
+        guidance = "".join(" " if _unsafe_char(char) else char for char in strip_ansi(detail)).strip()
+    provider = document.get("provider")
+    kind = _text_or_none(provider.get("kind")) if isinstance(provider, dict) else None
+    window = document.get("contract")
+    generation = _integer(window.get("current")) if isinstance(window, dict) else None
+    return ContractRefusal(update, guidance, _text_or_none(document.get("service_version")) or "",
+                           kind or "", generation)
+
+
+_CONTRACT_REPAIR = {
+    ("zh", "client"): "更新本会话的 AI Team OS 安装，再重开会话。",
+    ("zh", "service"): "更新提供本机服务的{installation}，再重启服务。",
+    ("zh", ""): "运行 aiteam service status 确认应更新哪一侧。",
+    ("en", "client"): "Update this session's AI Team OS install and reopen the session.",
+    ("en", "service"): "Update the service's {installation}, then restart the service.",
+    ("en", ""): "Check aiteam service status to identify which install to update.",
+}
+_CONTRACT_SOURCE = {
+    "zh": {"desktop": "桌面应用", "source": "源码安装", "package": "Python 包"},
+    "en": {"desktop": "desktop app", "source": "source install", "package": "Python package"},
+}
+_CONTRACT_LINE = {
+    "zh": "本机服务（版本 {version}，{provider}，接口 {generation}）因接口不兼容拒绝请求。{repair}",
+    "en": "Incompatible local service (version {version}, {provider}, API {generation}). {repair}",
+}
+
+
+def _render_contract_refusal(refusal: ContractRefusal, language: str, reliable: bool) -> tuple[str, str]:
+    zh = language == "zh"
+    kind = _CONTRACT_SOURCE[language].get(refusal.provider)
+    installation = kind or ("安装" if zh else "installation")
+    repair = _CONTRACT_REPAIR[(language, refusal.update)].format(installation=installation)
+    unknown = "未知" if zh else "unknown"
+    version = line_safe(clean_text(refusal.version)) or unknown
+    current = refusal.generation
+    generation = str(current) if current is not None and 0 <= current <= 999_999_999 else unknown
+    line = _fit_line(
+        _CONTRACT_LINE[language],
+        {"provider": kind or ("来源未知" if zh else "unknown source"), "generation": generation, "repair": repair},
+        {"version": version}, {"version": 28}, (),
+    )
+    parts = [MODEL_HEADER[(language, reliable)].replace("{line}", line)]
+    if refusal.detail:
+        label = "服务返回的原始指引" if zh else "Server guidance (original)"
+        parts.append(f"{label}: {refusal.detail}")
+    parts.append(MODEL_CLOSING[language])
+    return line, "\n".join(parts)
+
+
+def _contract_installation(host: str) -> str:
+    """Codex can resume one thread in several homes. Claude's session file already includes its folder."""
+    if host != "codex":
+        return host
+    home = _reported_codex_home()
+    identity = os.path.realpath(home) if home else ""
+    return hashlib.sha256(identity.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def emit_contract_refusal(host: str, event: str, payload: dict, opening: Opening, refusal: ContractRefusal,
+                          *, source: str = "", model_text: str = "",
+                          local_notices: tuple[LocalNotice | None, ...] = ()) -> Emitted:
+    """Show an actionable refusal once per session and keep the skipped notices owed."""
+    _api_up(host)
+    session_id = str(payload.get("session_id") or "")
+    cwd = str(payload.get("cwd") or os.getcwd())
+    language = resolve_language_local(host, cwd)
+    reliable = event != "SessionStart" or source == "startup"
+    installation, key = _contract_installation(host), sha8(repr(refusal))
+    line = note = ""
+    # Serialize competing refusal outputs without a persistent claim before stdout.
+    # The brief writer uses its own subfolder lock. No request runs under either lock.
+    with contextlib.ExitStack() as locks:
+        try:
+            locks.enter_context(_folder_locked(os_data_dir()))
+        except OSError as exc:
+            _diag(f"cannot serialize refusal output: {exc}")
+        if not _read_record(host, session_id).refused(installation, key):
+            line, note = _render_contract_refusal(refusal, language, reliable)
+        emitted = emit(host, event, user_text=line, model_text="\n".join(filter(None, (model_text, note))),
+                       local_notices=local_notices)
+        if reliable and line in emitted.user_lines:
+            _write_record(host, session_id, lambda record: _usable(record, time.time()).with_refusal(installation, key))
+    fetched = Fetched(ledger=CONTRACT_REFUSED)
+    finish(host, session_id, settle(host, source or PROMPT, opening, fetched, Plan("", False, ()),
+                                    delivered=emitted.delivered))
+    return emitted
 
 
 def last_failure() -> str:
@@ -2355,19 +2542,21 @@ def last_failure() -> str:
 
 
 def fetch_ledger(host: str, event: str, source: str, payload: dict, *, timeout: float = 2.0,
-                 deadline: float | None = None, **options) -> tuple[Pending | None, str]:
-    """``fetch_pending`` and why it failed ("" when it answered), asked once more 0.3s after a refusal.
+                 deadline: float | None = None, **options) -> tuple[Pending | ContractRefusal | None, str]:
+    """Fetch notices, actionable interface guidance or the reason the fetch failed.
 
-    A restarting API refuses for a moment; only a second refusal counts (§10.3.3).
+    A restarting API can refuse a connection for a moment; only a second connection refusal counts (§10.3.3).
     With ``deadline`` (a ``time.monotonic()`` instant) no request or pause runs past it,
-    and time run out is a timeout. Its result for decide is ``outcome(reason,
-    not_found_ok=True)``: a ledger 404 is an older service without one, an answer.
+    and time run out is a timeout. Known interface refusals are terminal for
+    this request. A ledger 404 is an older service without one.
     """
-    def ask() -> tuple[Pending | None, str]:
+    def ask() -> tuple[Pending | ContractRefusal | None, str]:
         left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if left <= 0:
             return None, "timeout"
         pending = fetch_pending(host, event, source, payload, timeout=left, **options)
+        if isinstance(pending, ContractRefusal):
+            return pending, CONTRACT_REFUSED
         return pending, "" if pending is not None else last_failure() or "error"
 
     pending, reason = ask()
@@ -2569,9 +2758,11 @@ def tui_env() -> str:
 
 
 def fetch_pending(host: str, event: str, source: str, payload: dict, *, reader: str = "",
-                  project_id: str = "", timeout: float) -> Pending | None:
-    """POST /api/notices/pending with this host's local records. None on any failure, never raises."""
+                  project_id: str = "", timeout: float, codex_launch: dict | None = None,
+                  codex_wake_id: str | None = None) -> Pending | ContractRefusal | None:
+    """POST this host's local records. Return notices, interface guidance or None on other failures."""
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     _failure("")
@@ -2603,8 +2794,22 @@ def fetch_pending(host: str, event: str, source: str, payload: dict, *, reader: 
                 "emitted": emitted[:500],
             },
         }
+        if host == "codex" and codex_launch is not None:
+            body["codex_launch"] = codex_launch
+        url = api_url()
+        if host == "codex":
+            core = _core()
+            if core is not None and core.is_loopback_host(urllib.parse.urlsplit(url).hostname):
+                body["facts"]["codex_home_dir"] = _reported_codex_home()
+                if codex_wake_id is not None:
+                    body["codex_wake_id"] = codex_wake_id
+                    # Only the local API can match this digest to the native turn
+                    # and the exact pointer. Neither the prompt nor turn ID leaves the hook.
+                    turn, prompt = payload.get("turn_id"), payload.get("prompt")
+                    if isinstance(turn, str) and isinstance(prompt, str):
+                        body["codex_wake_proof"] = hashlib.sha256(f"{turn}\n{prompt}".encode()).hexdigest()
         request = urllib.request.Request(
-            f"{api_url()}/api/notices/pending",
+            f"{url}/api/notices/pending",
             # ASCII escapes, not raw UTF-8: a lone surrogate (from a path, say) has no
             # UTF-8 form and would stop the request here; escaped, it reaches the API,
             # which replaces it with U+FFFD for this route.
@@ -2619,6 +2824,9 @@ def fetch_pending(host: str, event: str, source: str, payload: dict, *, reader: 
             return None
         document = json.loads(raw.decode("utf-8"))
     except Exception as exc:
+        refused = read_contract_refusal(exc)
+        if refused is not None:
+            return refused
         _failure(failure_reason(exc))
         return None
     if isinstance(document, dict) and document.get("success") is False:
@@ -2643,6 +2851,12 @@ def fetch_pending(host: str, event: str, source: str, payload: dict, *, reader: 
             or any(not isinstance(item, str) or not item for item in ids)):
         _failure("error")
         return None
+    if (codex_wake_id and body.get("codex_wake_proof") and document.get("codex_skip_wake_id") == codex_wake_id
+            and resolved_project_id and not (ids or user_text or model_text)):
+        # No local records were imported or notices claimed for a stopped prompt.
+        skipped = Pending(language, "", "", [], resolved_project_id)
+        skipped.codex_skip_wake_id = codex_wake_id
+        return skipped
     if inode:
         _write_offset(host, inode, end)
         _rotate(host)

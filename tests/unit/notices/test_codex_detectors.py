@@ -752,6 +752,13 @@ async def test_trust_wildcard_in_real_adapter_shape_is_supported(repo, codex_hom
     assert await trust.CodexTrustDetector().detect(_context(repo)) == []
 
 
+async def test_source_hook_trust_is_still_checked_when_the_receipt_is_unusable(repo, codex_home):
+    _manifest(codex_home)
+    (codex_home / "hooks" / copies.OBSERVER_DIRNAME / copies.RECEIPT_NAME).mkdir(parents=True)
+    [finding] = await trust.CodexTrustDetector().detect(_context(repo))
+    assert finding.catalog_id == "codex_untrusted" and finding.variant == ""
+
+
 async def test_trust_missing_modified_trusted_and_positional_identity(repo, codex_home):
     group, handler = _manifest(codex_home)
     detector = trust.CodexTrustDetector()
@@ -859,11 +866,11 @@ async def test_other_homes_and_disabled_hooks_are_not_missing_trust(repo, codex_
 def test_ownership_is_the_executed_script_not_an_arbitrary_argument(codex_home):
     installed = codex_home / "hooks" / copies.OBSERVER_DIRNAME
     script = str(installed / "hook.py")
-    assert trust._owned(f'python3 "{script}" --optional arg', installed)
-    assert not trust._owned(f'echo "{script}"', installed)
-    assert not trust._owned(f'python3 /other/program.py --input "{script}"', installed)
+    assert trust.adapter_hook(f'python3 "{script}" --optional arg', installed)
+    assert not trust.adapter_hook(f'echo "{script}"', installed)
+    assert not trust.adapter_hook(f'python3 /other/program.py --input "{script}"', installed)
     with pytest.raises(trust.UnsupportedDeclarationError):
-        trust._owned(f'env python3 "{script}"', installed)
+        trust.adapter_hook(f'env python3 "{script}"', installed)
 
 
 @pytest.mark.parametrize("suffix", ["; echo done", ">/tmp/output"], ids=["attached-semicolon", "redirect"])
@@ -959,7 +966,7 @@ async def _client(db_url, monkeypatch, registry):
     monkeypatch.setattr(deps, "_event_bus", EventBus(repo=repository))
     monkeypatch.setattr(detectors, "REGISTRY", tuple(registry))
     app = create_app()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
         yield client, repository
 
 

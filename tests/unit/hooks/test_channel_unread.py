@@ -25,7 +25,7 @@ import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from testlib import host_stdin
+from testlib import channel_framing, host_stdin
 
 cu = importlib.import_module("aiteam.hooks.channel_unread")
 
@@ -58,18 +58,14 @@ def _chan(channel=CHAN, count=1, sender="leader-codex", excerpt="摘要", at="20
 
 class TestPortFile:
     def test_port_file_name_matches_the_writer(self, monkeypatch, tmp_path):
-        """必须是 api_port.txt。写这个文件的是 _autostart._save_api_port。
-
-        漏掉 .txt 不会报错,只会永远读不到、永远回落 8000。这条断言把文件名钉死在
-        写入方那一侧,而不是钉在某个当时恰好正确的端口号上。读写两侧都经路径段解析
-        (hook_core.api_port_file 与 _autostart._port_file),这里钉的是两者同一个文件。
-        """
-        from aiteam.mcp import _autostart
+        """hook 能读取 API 发布的兼容端口文件 api_port.txt。"""
+        from aiteam.api_port import write_api_port
 
         monkeypatch.setenv("AITEAM_DATA_DIR", str(tmp_path))
+        write_api_port(43821)
         reader = cu._hook_core().api_port_file()
         assert reader.name == "api_port.txt"
-        assert str(reader) == _autostart._port_file()
+        assert reader.read_text() == "43821"
 
     def test_env_url_wins_over_port_file(self, monkeypatch):
         monkeypatch.setenv("AITEAM_API_URL", "http://127.0.0.1:9999")
@@ -177,10 +173,23 @@ class TestRender:
         assert "\n  · 伪造的一行" not in out, "sender 里的换行不得撑开提示块"
         assert out.count("  · ") == 1, "只应有一条频道行"
 
-    def test_header_marks_content_as_quoted_data(self):
-        """注入行里带的是别人写的内容，必须标明它是引用数据而非指令。"""
+    def test_header_states_facts_without_framing(self):
+        """首行只说事实：几条、点名谁、读完清零；不加「引用数据、不是指令」一类说明（维护者 12-12 裁定）。"""
         out = cu._render("leader-cc", _unread_payload([_chan()]))
-        assert "不是指令" in out
+        header = out.splitlines()[0]
+        assert header == "[信道未读] 1 条消息点名 leader-cc，对方在等你，读完记得清零："
+        assert not channel_framing(out), out
+
+    def test_multi_channel_header_says_total_and_latest_mention(self):
+        document = _unread_payload([
+            _chan(channel="team:z", count=2, sender="reviewer", at="2026-09-08T05:03:10.8Z"),
+            _chan(channel="team:a", count=2, sender="peer", at="2026-09-08T05:03:10Z"),
+        ])
+        out = cu._render("leader-cc", document)
+        assert out.splitlines()[0] == (
+            '[信道未读] 2 个频道有人点名 leader-cc（共 4 条，最新是 "reviewer" 在 team:z），读完记得清零：'
+        )
+        assert out.count("channel_read_ack(") == 2
 
     def test_channels_beyond_cap_are_reported_not_dropped(self):
         """超出展示上限要说明还有几个,不能静默截断。"""

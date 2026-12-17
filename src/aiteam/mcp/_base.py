@@ -7,10 +7,12 @@ that all tool modules depend on.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,44 +20,108 @@ import urllib.request
 from collections.abc import Callable
 from contextvars import ContextVar
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-import anyio
-
 from aiteam.api_port import read_api_port
+from aiteam.database_path import DATABASE_HEADER
 from aiteam.diagnostics import proxy_snapshot, record_event, response_snapshot, safe_url
 from aiteam.mcp._error_recovery import classify_http_error, get_connection_recovery
-from aiteam.paths import DEFAULT_API_PORT, api_url_for, cc_config_dir, open_api
+from aiteam.paths import (
+    CONTRACT_HEADER,
+    CONTRACT_NEEDS_HEADER,
+    DEFAULT_API_PORT,
+    api_url_for,
+    cc_config_dir,
+    is_loopback_host,
+)
+from aiteam.paths import open_api as open_connection
+from aiteam.runtime import transport
+
+if TYPE_CHECKING:
+    import anyio
+
+    from aiteam.types import RuntimeStatus
 
 logger = logging.getLogger(__name__)
 
-def _get_api_url() -> str:
-    """Use the HTTP request's listener, or retain stdio environment/port discovery."""
+_stdio_runtime: RuntimeStatus | None = None
+
+
+def bind_stdio_runtime(status: RuntimeStatus | None) -> None:
+    """Use the address and database verified by the shared runtime for this session."""
+    global _stdio_runtime
+    _stdio_runtime = status
+
+
+def is_http_request() -> bool:
+    return _http_request_context.get() is not None
+
+
+def get_api_connection() -> tuple[str, dict[str, str]]:
+    """Return the current API address and the database header scoped to that address."""
     scope = _http_request_context.get()
     if scope is not None:
         if not scope.get("api_url"):
             raise ValueError("HTTP MCP request has no verified local API address")
-        return scope["api_url"]
+        return scope["api_url"], {}
     env_url = os.environ.get("AITEAM_API_URL")
     if env_url:
-        return env_url
-    return api_url_for(read_api_port() or DEFAULT_API_PORT)
+        return env_url, {}
+    status = _stdio_runtime
+    if status is None:
+        return api_url_for(read_api_port() or DEFAULT_API_PORT), {}
+    if not status.ok or status.state != "running":
+        return "", {}
+    target = urllib.parse.urlsplit(status.url)
+    if status.db_path and target.scheme == "http" and is_loopback_host(target.hostname):
+        return status.url, transport.database_headers(status.db_path)
+    return status.url, {}
 
 
-# Same advice as /os-up: the API starts with the MCP server; never start another by hand.
+def _get_api_url() -> str:
+    return get_api_connection()[0]
+
+
+def make_api_request(
+    url: str, database_headers: dict[str, str], *, method: str, headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+) -> urllib.request.Request:
+    request = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
+    scope = _http_request_context.get()
+    if scope is not None:
+        if not scope.get("api_url") or not url.startswith(scope["api_url"] + "/"):
+            raise ValueError("HTTP MCP callback requires its original API listener")
+        for name in (CONTRACT_HEADER, CONTRACT_NEEDS_HEADER):
+            if name in scope:
+                request.add_unredirected_header(name, scope[name])
+    for name, value in database_headers.items():
+        request.add_unredirected_header(name, value)
+    return request
+
+
+def open_api(request: urllib.request.Request | str, timeout: float):
+    """Keep verified requests on their selected listener across redirects."""
+    if is_http_request():
+        # An undeclared client also stays undeclared on internal API calls.
+        return transport.open_api(request, timeout, declare=False)
+    if isinstance(request, urllib.request.Request) and request.has_header(DATABASE_HEADER.capitalize()):
+        return transport.open_api(request, timeout)
+    return open_connection(request, timeout)
+
+
 API_DOWN_HINT = (
-    "API 随 MCP 自动拉起，不需要手动启动：先调 os_health_check 确认，异常时调 os_restart_api；"
-    "MCP 工具也不可用时请用户重启 Claude Code 或 Codex。不要手动再起一个 uvicorn 实例"
+    "先调 os_health_check 确认本机服务状态。服务持续不可用时，运行 aiteam service restart。"
 )
 
 # Project directory for DB isolation — set by Claude Code environment
 PROJECT_DIR = os.environ.get("CLAUDE_PROJECT_DIR", "")
 
-# Process-level project ID — resolved once at startup from cwd → root_path match.
+# Process-level project ID — resolved once from cwd → root_path match.
 # Safe because each CC session spawns its own MCP server subprocess.
-# Set by _init_session_project() after API is ready, before mcp.run().
+# Set by _init_session_project(): before mcp.run() once the API is ready, or, in a
+# held session, by the readiness check of the first tool call the API can serve.
 _session_project_id: str = ""
 _http_request_context: ContextVar[dict[str, str] | None] = ContextVar(
     "aiteam_mcp_http_request_context", default=None,
@@ -68,6 +134,8 @@ _http_thread_limiters: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.Capaci
 
 
 async def _run_http_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    import anyio
+
     loop = asyncio.get_running_loop()
     limiter = _http_thread_limiters.get(loop)
     if limiter is None:
@@ -84,6 +152,163 @@ def _current_project_id() -> str:
 def _current_cwd() -> str:
     scope = _http_request_context.get()
     return scope.get("project_dir", "") if scope is not None else os.getcwd()
+
+
+# ============================================================
+# The API's health answer
+# ============================================================
+
+
+def api_health_version(base_url: str, timeout: float) -> str | None:
+    """Read the health version when there is no runtime-bound database."""
+    try:
+        with open_api(f"{base_url}/api/health", timeout) as response:
+            data = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        logger.debug("No health answer at %s (%s: %s)", base_url, type(exc).__name__, exc)
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if isinstance(version, str) and version else None
+
+
+# ============================================================
+# Held tool calls: the session's API cannot serve them yet
+# ============================================================
+
+
+# The autostart's health probe budget; a health answer takes milliseconds.
+_HOLD_PROBE_TIMEOUT_S = 2.0
+_PROJECT_UNRESOLVED = (
+    "本机服务已恢复应答，但查询本会话所属项目没有成功（服务可能正忙），这次调用没有发出。"
+    "稍后重试即可，不用重开会话。"
+)
+_DATABASE_CHANGED = "服务地址已由另一个数据库使用，这次调用未完成。稍后重试会重新查找本会话的数据库。"
+
+
+def _answer_instead(message: str, category: str) -> dict[str, Any]:
+    """What a call answers in place of the API's answer: *message* is the hint too, the
+    advice that fits the reason."""
+    return {"success": False, "error": message, "hint": message, "_error_category": category}
+
+
+def _unavailable(message: str, *, reason: str = "") -> dict[str, Any]:
+    """A held call's answer: the report (a restart cannot free a port another program holds)."""
+    category = reason if reason in {"db_mismatch", _CONTRACT_REFUSED} else "api_unavailable"
+    return _answer_instead(message, category)
+
+
+# The category of an answer the service refused for this session's interface contract.
+_CONTRACT_REFUSED = "contract_mismatch"
+
+
+def contract_refused_answer(status: int, body: bytes | str) -> dict[str, Any] | None:
+    """What a call answers when an error response is the service's refusal of this
+    session's interface contract (aiteam.paths.contract_refusal): the service's line,
+    which names the installation to update, as error and hint. A restart helps only once
+    that installation is updated. None for any other error response."""
+    refused = transport.refused_response(status, body)
+    return _refusal_answer(refused) if refused else None
+
+
+def _refusal_answer(refused: dict) -> dict[str, Any]:
+    return {**refused, **_answer_instead(refused["detail"], _CONTRACT_REFUSED)}
+
+
+def is_contract_refused(answer: object) -> bool:
+    """Whether *answer* is a contract_refused_answer."""
+    return isinstance(answer, dict) and answer.get("_error_category") == _CONTRACT_REFUSED
+
+
+class _SessionHold:
+    """A stdio session whose tool calls wait for its API (hold_api_requests), and the
+    readiness check that ends the wait."""
+
+    def __init__(self, report: str, *, resolve_project: bool) -> None:
+        self._report = report  # the autostart's report (design 4.9)
+        self._resolve_project = resolve_project  # the startup's project query waits for the API
+        self.released = False
+        self._address_answered = False  # the address gave a health answer
+        self._lock = threading.Lock()  # one readiness check at a time
+        self._checks = 0  # readiness checks finished
+        self._outcome: dict[str, Any] | None = None  # what the last one answered
+
+    def ready_answer(self) -> dict[str, Any] | None:
+        """The readiness check: None once the session's API serves, else what a call
+        answers instead.
+
+        The address must answer a health check; then the project query must settle:
+        a project matched, or the query answered and none did. A query that fails (a
+        timeout, a 5xx, no connection) or that the service refuses for this session's
+        interface contract keeps the session held, and the next call tries again. One
+        check runs at a time, and calls that waited for it answer its outcome instead
+        of repeating it, so concurrent calls query the project once.
+        """
+        checks = self._checks
+        with self._lock:
+            if not self.released and self._checks == checks:  # none finished while this call waited
+                self._outcome = self._address_answer() or self._project_answer()
+                self._checks += 1
+                self.released = self._outcome is None
+                if self.released:
+                    record_event("mcp.api_requests.released")
+            return None if self.released else dict(self._outcome)
+
+    def _address_answer(self) -> dict[str, Any] | None:
+        """Check the same database and capability before retrying a project query."""
+        status = _stdio_runtime
+        if status is not None:
+            from aiteam.mcp._autostart import inspect_stdio_runtime
+
+            current = inspect_stdio_runtime(status, _HOLD_PROBE_TIMEOUT_S)
+            bind_stdio_runtime(current)
+            if current.ok and current.state == "running":
+                return None
+            if current.reason == _CONTRACT_REFUSED and current.detail.get("detail"):
+                return _refusal_answer(current.detail)
+            return _unavailable(current.message or self._report, reason=current.reason)
+        if not self._address_answered:
+            if api_health_version(_get_api_url(), _HOLD_PROBE_TIMEOUT_S) is None:
+                return _unavailable(self._report)
+            self._address_answered = True
+        return None
+
+    def _project_answer(self) -> dict[str, Any] | None:
+        """Run the project query the startup skipped or had refused; what to answer while
+        it has not settled."""
+        return _init_session_project() if self._resolve_project else None
+
+
+# Set until a stdio session can verify its API and resolve its project.
+_api_hold: _SessionHold | None = None
+
+
+def hold_api_requests(report: str, *, resolve_project: bool = False) -> None:
+    """Hold this session's tool calls until its API can serve them.
+
+    Meanwhile they answer *report* (the autostart's, or the service's refusal of this
+    session's contract) and send nothing. The hold ends when the address answers a
+    health check and, with *resolve_project*, the startup's project query, skipped or
+    refused meanwhile, has settled (_SessionHold.ready_answer).
+    """
+    global _api_hold
+    _api_hold = _SessionHold(report, resolve_project=resolve_project)
+    record_event("mcp.api_requests.held")
+
+
+def api_ready_answer() -> dict[str, Any] | None:
+    """The readiness check on the two ways a tool needs the API: sending a request
+    (_api_call) and reading the session's project (_resolve_project_id). None when
+    it may go on, else what the call answers instead. Only a held session has
+    anything to check; tools that need no API never reach it."""
+    hold = None if is_http_request() else _api_hold
+    return hold.ready_answer() if hold is not None else None
+
+
+def _hold_after_rejection(status: RuntimeStatus | None, report: str) -> None:
+    """On the next tool call, inspect the database again before sending requests."""
+    if (status is not None and _stdio_runtime is status
+            and (_api_hold is None or _api_hold.released)):
+        hold_api_requests(report, resolve_project=True)
 
 
 # ============================================================
@@ -107,9 +332,29 @@ def _api_call(
             (e.g. {"X-Project-Id": "..."} for ecosystem project scoping).
 
     Returns:
-        API response as a JSON dict
+        API response as a JSON dict; while a held session's API cannot serve yet
+        (api_ready_answer), what the readiness check answers, and nothing sent.
     """
-    url = f"{_get_api_url()}{urllib.parse.quote(path, safe='/?&=%')}"
+    held = api_ready_answer()
+    if held is not None:
+        return held
+    return _send_api_request(method, path, data, extra_headers)
+
+
+def _send_api_request(
+    method: str,
+    path: str,
+    data: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    *,
+    timeout: float = 30,
+) -> dict[str, Any]:
+    """_api_call without the readiness check: for the readiness check's own project query."""
+    api_url, database_headers = get_api_connection()
+    if not api_url:
+        return _unavailable(API_DOWN_HINT)
+    url = f"{api_url}{urllib.parse.quote(path, safe='/?&=%')}"
+    stdio_status = _stdio_runtime if database_headers else None
     headers = {"Content-Type": "application/json"}
     scope = _http_request_context.get()
     project_dir = scope.get("project_dir", "") if scope is not None else PROJECT_DIR
@@ -151,14 +396,14 @@ def _api_call(
     if data is not None:
         body_bytes = json.dumps(data).encode("utf-8")
 
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    req = make_api_request(url, database_headers, data=body_bytes, headers=headers, method=method)
     started = time.monotonic()
     context = {"request_id": request_id, "method": method, "url": safe_url(url)}
     record_event("http.client.started", **context, proxy=proxy_snapshot(url))
     transport: dict[str, Any] = {}
 
     try:
-        with open_api(req, 30) as resp:
+        with open_api(req, timeout) as resp:
             transport = response_snapshot(resp)
             result = json.loads(resp.read().decode("utf-8"))
         record_event("http.client.completed", **context, **transport,
@@ -172,6 +417,12 @@ def _api_call(
             error_body = e.read().decode("utf-8")
         except Exception:
             pass
+        if e.code == 421 and stdio_status is not None:
+            _hold_after_rejection(stdio_status, _DATABASE_CHANGED)
+            return _unavailable(_DATABASE_CHANGED, reason="db_mismatch")
+        refused = contract_refused_answer(e.code, error_body)
+        if refused is not None:
+            return refused
         classification = classify_http_error(e.code, error_body)
         result: dict[str, Any] = {
             "success": False,
@@ -187,9 +438,10 @@ def _api_call(
                      elapsed_ms=round((time.monotonic() - started) * 1000, 3))
         reason_str = str(e.reason)
         recovery_info = get_connection_recovery(reason_str)
+        _hold_after_rejection(stdio_status, API_DOWN_HINT)
         return {
             "success": False,
-            "error": f"无法连接到 AI Team OS API ({_get_api_url()}): {e.reason}",
+            "error": f"无法连接到 AI Team OS API ({safe_url(api_url)}): {e.reason}",
             "hint": API_DOWN_HINT,
             "_error_category": recovery_info.get("category", "api_unavailable"),
             "_recovery": recovery_info.get("recovery", ""),
@@ -473,13 +725,21 @@ def _resolve_team_id(team_id: str) -> str:
 
 
 def _resolve_project_id(project_id: str) -> str:
-    """Resolve project_id: explicit param > session constant > empty.
+    """Resolve project_id: explicit param > the session's project > empty.
 
-    _session_project_id is set once at startup from cwd matching.
-    No dynamic resolution = no recursion risk.
+    The session's project is resolved once from cwd: at startup, or in a held
+    session by the readiness check run here, once its API serves. Until then the
+    call stops here and answers the check's report as its error, the one a request
+    would answer, rather than going on as if no project were registered.
     """
     if project_id:
         return project_id
+    held = api_ready_answer()
+    if held is not None:
+        # Imported here: this module loads on the standard library alone (_run_http_sync).
+        from fastmcp.exceptions import ToolError
+
+        raise ToolError(held["error"])
     return _current_project_id()
 
 
@@ -488,25 +748,49 @@ def _resolve_project_id(project_id: str) -> str:
 # ============================================================
 
 
-def _init_session_project() -> None:
-    """Resolve project_id once from cwd at startup. No recursion possible."""
+def start_session_project() -> bool:
+    """Hold calls until the session can resolve its own project, including after a refusal."""
+    unresolved = _init_session_project(timeout=2.0)
+    if unresolved is None:
+        return True
+    hold_api_requests(unresolved["error"], resolve_project=True)
+    return False
+
+
+def _init_session_project(*, timeout: float = 30) -> dict[str, Any] | None:
+    """Resolve the session's project from cwd, once the API serves.
+
+    None once settled: a project matched, or the query answered and none did. Else what
+    a call answers while it has not, the project left unresolved for the caller to
+    retry: the service's refusal of this session's contract, or the report of a query
+    that failed (a timeout, a 5xx, no connection, an answer that is not the project list).
+    """
     global _session_project_id
-    try:
-        projects = _api_call("GET", "/api/projects")
-        cwd = os.getcwd().replace("\\", "/").rstrip("/").lower()
-        # Longest-prefix match — multiple projects can match via prefix
-        # (e.g. C:/Users/TUF and C:/Users/TUF/Desktop/AI...); pick the most specific.
-        best_p = None
-        best_len = -1
-        for p in projects.get("data", []):
-            rp = (p.get("root_path") or "").replace("\\", "/").rstrip("/").lower()
-            if rp and (cwd == rp or cwd.startswith(rp + "/")) and len(rp) > best_len:
-                best_p = p
-                best_len = len(rp)
-        if best_p is not None:
-            _session_project_id = best_p["id"]
-            logger.info("Session project: %s (%s)", best_p.get("name"), best_p["id"][:8])
-            return
+    projects = _send_api_request("GET", "/api/projects", timeout=timeout)
+    if is_contract_refused(projects):
+        logger.warning("Session project unresolved: the service refused this session (%s)", projects["error"])
+        return projects
+    rows = projects.get("data") if isinstance(projects, dict) else None
+    if not isinstance(rows, list) or projects.get("success") is False:
+        logger.warning("Session project unresolved: the project query failed (%s)",
+                       projects.get("error") if isinstance(projects, dict) else type(projects).__name__)
+        return _unavailable(_PROJECT_UNRESOLVED)
+    cwd = os.getcwd().replace("\\", "/").rstrip("/").lower()
+    # Longest-prefix match — multiple projects can match via prefix
+    # (e.g. C:/Users/TUF and C:/Users/TUF/Desktop/AI...); pick the most specific.
+    best_p = None
+    best_len = -1
+    for p in rows:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        rp = (p.get("root_path") or "").replace("\\", "/").rstrip("/").lower()
+        if rp and (cwd == rp or cwd.startswith(rp + "/")) and len(rp) > best_len:
+            best_p = p
+            best_len = len(rp)
+    if best_p is None:
+        _session_project_id = ""
         logger.info("No project match for cwd=%s", cwd)
-    except Exception as e:
-        logger.warning("Failed to resolve session project: %s", e)
+        return None
+    _session_project_id = best_p["id"]
+    logger.info("Session project: %s (%s)", best_p.get("name"), best_p["id"][:8])
+    return None

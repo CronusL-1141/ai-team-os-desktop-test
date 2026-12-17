@@ -256,17 +256,12 @@ HOOK_SURFACE: list[tuple[str, str, list[tuple[str, str, int]]]] = [
     ]),
     ("Stop", "", [
         ("send_event.py", "Stop", 5),
-        # 盲停守卫：有活在飞却没武装 watcher 时拦一道。脚本与测试早就在，
-        # 却一直零注册面——本该拦住"忘记武装"的守卫自己没上岗。
-        ("turn_end_guard.py", "", 5),
     ]),
     ("UserPromptSubmit", "", [
         ("context_tracker.py", "", 5),
         # 信道未读徽章。argv 显式带角色标识——身份不嗅探环境，也不用 session_id
         # （按会话记水位会让每开一个新会话就把历史消息重算成未读）。
         ("channel_unread.py", "leader-cc", 5),
-        # 用户在场标记：用户每次发言刷新 manual 窗口，Stop 守卫在窗口内不拦收工。
-        ("turn_end_guard.py", "user-prompt", 5),
         # 子 agent 交付（hand-back 消息、任务完成通知）那一轮标上水位与复用建议。
         ("agent_watermark.py", "user-prompt", 5),
     ]),
@@ -306,6 +301,7 @@ HOOK_SUPPORT_MODULES: tuple[str, ...] = (
     "hook_delivery.py",  # the one classified, ledgered POST to /api/hooks/event (I25)
     "branch_claim.py",   # S5 branch claims: their store, liveness and release command
     "teardown_guard.py",  # S4 teardown assessment: would tearing these targets down lose work
+    "shell_lexer.py",     # a Bash line as written, and which guards it is for (S3-S5, the watchdog)
     "managed_paths.py",   # the one link rule for every write and delete (design D8)
     "hook_versions.py",   # version folders, CURRENT, stubs: what the chain removal runs from beside itself
 )
@@ -324,6 +320,9 @@ RETIRED_HOOK_SCRIPTS: tuple[str, ...] = (
     # retired 2026-09-23: its PostToolUse stdout never reached the model; the
     # ecosystem writeback hint now rides in the meeting_conclude result instead
     "meeting_ecosystem_writeback.py",
+    # retired in v1.19.0 with the watcher it made the session arm: a mention now
+    # wakes an idle session itself (docs/wake-layer-relocation-design.md §9.2)
+    "turn_end_guard.py",
 )
 
 # Slash commands retired from plugin/commands/. The installers no longer decide by this
@@ -332,6 +331,7 @@ RETIRED_HOOK_SCRIPTS: tuple[str, ...] = (
 # the OS shipped. The asset backup's manifest still reads it from here.
 RETIRED_COMMAND_FILES: tuple[str, ...] = (
     "os-init.md",   # retired 2026-09-14: it wrote aiteam.yaml, which nothing reads
+    "os-watcher.md",  # retired in v1.19.0: it muted the turn-end guard, retired with it
 )
 
 RUNTIME_HOOKS_DIRNAME = "ai-team-os"
@@ -344,6 +344,11 @@ PLUGIN_CHAIN_FILES: tuple[str, ...] = ("uninstall_main_chain.py", "auto_install.
 # Set when a step could not do its part (a registration file it may not or cannot write);
 # the run goes on with the rest and main() / the updater end with exit code 1.
 FAILED: list[str] = []
+
+# The released updater reloads install.py after pulling, but keeps its original
+# update.py. It switches all folders first and calls record_install once per folder.
+_update_folders: tuple[Path, ...] = ()
+_editable_before_pip: tuple[str, int] | None = None
 
 
 @functools.cache
@@ -383,10 +388,10 @@ def _is_our_hook(command: str) -> bool:
     return _hook_versions().hook_script(command, RUNTIME_HOOKS_DIRNAME) in (*HOOK_SCRIPTS, *RETIRED_HOOK_SCRIPTS)
 
 
-def hook_release(project_root: Path):
+def hook_release(project_root: Path, *, version: str | None = None):
     """The hook files this checkout installs as one version: the entries and the modules they load."""
     return _hook_versions().Release.from_folder(project_root / "plugin" / "hooks", HOOK_SCRIPTS + HOOK_SUPPORT_MODULES,
-                                                HOOK_SCRIPTS, source_version(project_root))
+                                                HOOK_SCRIPTS, version or source_version(project_root))
 
 
 def _quoted(value: Path | str) -> str:
@@ -394,7 +399,7 @@ def _quoted(value: Path | str) -> str:
     return f'"{str(value).replace(chr(92), "/")}"'
 
 
-def hook_command(script: str, arg: str = "") -> str:
+def hook_command(script: str, arg: str = "", *, python: Path | None = None) -> str:
     """The settings.json command for one main-chain script.
 
     ``"<this interpreter>" "<runtime dir>/<script>" [arg]``, with the runtime dir
@@ -404,8 +409,21 @@ def hook_command(script: str, arg: str = "") -> str:
     The commands never change with a version: the stub under each name runs the
     version CURRENT names.
     """
-    command = f"{_quoted(sys.executable)} {_quoted(_hook_core().cc_main_chain_command_dir() + '/' + script)}"
+    command = f"{_quoted(python or sys.executable)} {_quoted(_hook_core().cc_main_chain_command_dir() + '/' + script)}"
     return f"{command} {arg}" if arg else command
+
+
+def desktop_owns_config() -> bool:
+    """Whether this source installer must defer to the desktop app for this profile."""
+    core = _hook_core()
+    return (core.chain_owner() or {}).get("installed_by") == "package"
+
+
+def require_source_config() -> bool:
+    if not desktop_owns_config():
+        return True
+    _fail("The desktop app owns this Claude Code profile. Manage its connection in the desktop app.")
+    return False
 
 
 class ChainUpdate:
@@ -424,6 +442,8 @@ class ChainUpdate:
 
     def prepare(self) -> bool:
         """Steps 0 to 3: the version folder, the new stubs, the owner record; nothing that runs changes yet."""
+        if not require_source_config():
+            return False
         if self.plan.refusal:
             _fail(f"Hook chain not installed: {self.plan.refusal}")
             return False
@@ -436,6 +456,8 @@ class ChainUpdate:
 
     def switch(self) -> bool:
         """Step 4: CURRENT names the new version (one atomic replace); False when it was not switched."""
+        if not require_source_config():
+            return False
         try:
             _hook_versions().commit(self.plan, self.done)
         except (OSError, RuntimeError) as exc:
@@ -479,6 +501,8 @@ def register_settings() -> bool:
     it was. An unreadable settings.json is never rewritten; one at the user's link is
     not written either, and what to add by hand is printed instead.
     """
+    if not require_source_config():
+        return False
     hv = _hook_versions()
     config = _hook_core().cc_config_dir()
     surface, counts = _surface_commands(), {}
@@ -555,6 +579,8 @@ def switch_hook_chains(project_root: Path, folders: list[Path]) -> dict[Path, Ch
     whole installs to a few file replaces. Returns the chains that were switched; the
     caller then finishes each (registration, assets, cleanup) with that folder selected.
     """
+    global _update_folders
+    _update_folders = tuple(folders)
     prepared = {}
     for folder in folders:
         apply_config_dir(str(folder))
@@ -573,6 +599,8 @@ def switch_hook_chains(project_root: Path, folders: list[Path]) -> dict[Path, Ch
 
 def rollback_hooks() -> bool:
     """``--rollback``: point this config folder's hook chain back at its previous version (design D5)."""
+    if not require_source_config():
+        return False
     hv, core = _hook_versions(), _hook_core()
     config, chain = core.cc_config_dir(), core.cc_main_chain_dir()
     try:
@@ -840,6 +868,8 @@ def register_global_mcp(project_root: Path, *, force: bool = False) -> None:
     its own copy of the same MCP server. Pass ``force=True`` (installer flag
     ``--force-mcp``) to register anyway.
     """
+    if not require_source_config():
+        return
     global_config = _hook_core().cc_global_config()
     state = plugin_install_state()
     if state == PLUGIN_ENABLED and not force:
@@ -1094,7 +1124,7 @@ print(json.dumps({"file": aiteam.__file__, "dist": dist}))
 """
 
 
-def package_problem(project_root: Path) -> str | None:
+def package_problem(project_root: Path, *, python: Path | None = None) -> str | None:
     """Why the aiteam package the MCP server will import is not this checkout's; None when it is.
 
     Probed the way Claude Code launches the server (``python -m aiteam.mcp.server``):
@@ -1106,8 +1136,13 @@ def package_problem(project_root: Path) -> str | None:
     import tempfile
 
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    if python and env.get("AITEAM_DESKTOP_ROOT"):
+        # The launcher's isolation belongs to the bundled interpreter. Probe
+        # the system installation with the same user site its MCP entry uses.
+        env.pop("PYTHONNOUSERSITE", None)
     try:
-        result = subprocess.run([sys.executable, "-c", _PACKAGE_PROBE], capture_output=True, text=True,
+        result = subprocess.run([str(python or sys.executable), "-B", "-c", _PACKAGE_PROBE],
+                                capture_output=True, text=True,
                                 timeout=30, cwd=tempfile.gettempdir(), env=env)
         info = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
@@ -1196,12 +1231,23 @@ def verify_runtime_dependencies(project_root: Path) -> list[str]:
 
 def install_python_package(project_root: Path) -> bool:
     """pip install -e . (retried past PEP 668), then the import checks; True when everything imports."""
+    # pip can rebind another checkout's editable install to this one. Preserve
+    # evidence only when the old binding already selected the requested source.
+    global _editable_before_pip
+    import runpy
+
+    source = project_root / "src"
+    reader = source / "aiteam" / "runtime" / "import_roots.py"
+    _editable_before_pip = runpy.run_path(str(reader))["before_pip"](source, _managed()) if reader.is_file() else None
     print("[...] Installing the aiteam package and its dependencies (pip install -e .)...")
     if pip_install(["-e", "."], project_root):
         print("[OK] pip install -e . done")
     else:
         print("[WARN] pip install -e . failed - checking what is missing...")
-    return not verify_runtime_dependencies(project_root)
+    broken = verify_runtime_dependencies(project_root)
+    if broken:
+        _fail(f"Python package verification failed ({', '.join(broken)}).")
+    return not broken
 
 
 def _import_package_module(project_root: Path, name: str):
@@ -1227,9 +1273,13 @@ def migrate_data_dir(project_root: Path, *, apply: bool = True) -> dict | None:
     if resolution.mode != "legacy":
         print(f"[OK] Data directory: {resolution.path} ({resolution.mode}), nothing to migrate")
         return None
+    if FAILED:
+        print("[SKIP] Incomplete installation. The data directory stays where it is.")
+        return {"action": "apply" if apply else "dry_run", "ok": False, "reason": "not_run"}
     try:
         migration = _import_package_module(project_root, "aiteam.data_dir_migration")
-        result = migration.migrate(apply=apply)
+        stop_if_idle = functools.partial(migration.stop_api_default, during_update=True)
+        result = migration.migrate(apply=apply, stop_api=stop_if_idle)
     except Exception as exc:  # noqa: BLE001 - the update goes on with the data in place
         print(f"[WARN] Data directory migration did not run ({type(exc).__name__}: {exc});"
               f" the data stays at {resolution.path}")
@@ -1237,6 +1287,29 @@ def migrate_data_dir(project_root: Path, *, apply: bool = True) -> dict | None:
                 "error": f"{type(exc).__name__}: {exc}"[:300]}
     print(migration.format_result(result))
     return result.outcome()
+
+
+def _finish_service_update(project_root: Path, folders: tuple[Path, ...]) -> None:
+    """Use the just-updated package even if the updater imported the old one."""
+    if FAILED:
+        print("[SKIP] Some installation steps failed. The local service was left alone.")
+        return
+    source = project_root / "src"
+    if not (source / "aiteam" / "runtime" / "installer.py").is_file():
+        print("[WARN] Service check unavailable in this partial checkout. Run aiteam service status.")
+        return
+    print("[..] Checking the local AI Team OS service...", flush=True)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-m", "aiteam.runtime.installer", str(project_root),
+             json.dumps(_editable_before_pip), *map(str, folders)],
+            env={**os.environ, "PYTHONPATH": str(source), "PYTHONIOENCODING": "utf-8"}, timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _fail(f"Could not finish the service check ({exc}). Run aiteam service status.")
+        return
+    if result.returncode:
+        _fail("Could not verify the service update. Run aiteam service status.")
 
 
 def record_install(project_root: Path, *, migration: dict | None = None) -> None:
@@ -1254,6 +1327,12 @@ def record_install(project_root: Path, *, migration: dict | None = None) -> None
         print(f"[OK] Install recorded in {_hook_versions().append_install_record(core.os_data_dir(), record)}")
     except OSError as exc:
         print(f"[WARN] Install not recorded: {exc}")
+    # The last registration is also the final callback made by older updaters.
+    # Fresh installs and --rollback never enter switch_hook_chains.
+    global _update_folders
+    if _update_folders and core.cc_config_dir() == _update_folders[-1]:
+        folders, _update_folders = _update_folders, ()
+        _finish_service_update(project_root, folders)
 
 
 def main():
@@ -1321,6 +1400,8 @@ def main():
     if args.rollback and (args.update or args.package or args.force_mcp):
         parser.error("--rollback goes alone (with --config-dir at most)")
     apply_config_dir(args.config_dir)
+    if not require_source_config():
+        sys.exit(1)
     if args.rollback:
         sys.exit(0 if rollback_hooks() else 1)
 

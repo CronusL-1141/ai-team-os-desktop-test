@@ -128,7 +128,7 @@ def _install_python_package(project_root: Path, install_mod) -> None:
     try:
         install_mod.install_python_package(project_root)
     except Exception as exc:  # noqa: BLE001 - a package step must never abort the update
-        print(f"[WARN] Python package step failed: {type(exc).__name__} - continuing")
+        install_mod._fail(f"Python package step failed ({type(exc).__name__}). Continuing with the assets.")
 
 
 def _load_install_module(project_root: Path):
@@ -173,6 +173,8 @@ def _refresh_install_surface(project_root: Path, install_mod, folders: list[Path
     chains = install_mod.switch_hook_chains(project_root, folders)
     for folder in folders:
         install_mod.apply_config_dir(str(folder))
+        if install_mod.desktop_owns_config():
+            continue
         if len(folders) > 1:
             print(f"[..] {folder}")
         print("[...] Merging MCP server config ...")
@@ -250,6 +252,8 @@ def run_update(project_root: Path, *, config_dir: str | None = None, migrate_dat
         print("[FAIL] install.py could not be loaded - nothing was updated")
         sys.exit(1)
     install_mod.apply_config_dir(config_dir)
+    if not install_mod.require_source_config():
+        sys.exit(1)
     chosen = config_dir is not None
 
     print("=" * 50)
@@ -277,6 +281,8 @@ def run_update(project_root: Path, *, config_dir: str | None = None, migrate_dat
     print()
     # The rest runs the installer as pulled just now, not the one loaded before the pull.
     install_mod = _load_install_module(project_root) or install_mod
+    if not install_mod.require_source_config():
+        sys.exit(1)
 
     # Step 2 - pip install -e ., then prove the package and its dependencies import
     if offline:
@@ -306,6 +312,8 @@ def run_update(project_root: Path, *, config_dir: str | None = None, migrate_dat
     print("[5/5] Recording the install...")
     for folder in folders:
         install_mod.apply_config_dir(str(folder))
+        if install_mod.desktop_owns_config():
+            continue
         if data_dir is not None:
             install_mod.record_install(project_root, migration=migration)
         else:
@@ -319,7 +327,7 @@ def run_update(project_root: Path, *, config_dir: str | None = None, migrate_dat
     local_commit_after = _git_local_commit(project_root) if git_repo else "n/a"
 
     print("=" * 50)
-    print("  Update complete!")
+    print("  Update incomplete" if install_mod.FAILED else "  Update complete!")
     print("=" * 50)
     print()
     if local_ver_before != local_ver_after or local_commit_before != local_commit_after:

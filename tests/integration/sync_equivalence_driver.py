@@ -165,11 +165,6 @@ async def _requests(client, work: Path, log: list) -> None:
     briefing = data(await call("POST", "/api/leader-briefings", {"title": "decide", "project_id": pid}))
     await call("PUT", f"/api/leader-briefings/{briefing.get('id', '')}/resolve", {"resolution": "done"})
 
-    scheduled = data(await call("POST", "/api/scheduler", {"name": "tick", "interval_seconds": 3600,
-                                                          "action_type": "wake_agent", "team_id": team_id}))
-    await call("PUT", f"/api/scheduler/{scheduled.get('id', '')}", {"enabled": False})
-    await call("DELETE", f"/api/scheduler/{scheduled.get('id', '')}")
-
     await call("POST", "/api/hooks/event", _hook("Stop", session, work / "proj"))
     await call("POST", "/api/hooks/event", _hook("SessionEnd", session, work / "proj", reason="exit"))
 
@@ -184,7 +179,7 @@ async def _drive(variant: str, work: Path, db_url: str) -> list:
     async with app.router.lifespan_context(app):
         await _after_startup(variant, db_url)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             await _requests(client, work, log)
     return log
 

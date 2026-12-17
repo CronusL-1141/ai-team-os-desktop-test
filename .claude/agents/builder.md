@@ -1,8 +1,8 @@
 ---
 # 生成文件，勿手改：改 .claude/agent-slots/builder.md 后运行 aiteam agents compose。
-# aiteam-compose template=76de93edb3b772f7544d35605bb4e7092e756727bd98191419aca8c31121e50c slots=d8af2e10ad2d676a97f1403f57d3316ea24b76a9a214357d8c473d7ef96f2af5
+# aiteam-compose template=23675e0e15736fdcbc5f379be6ddba29293e863901a86ddf01266c9c2d537b5e slots=e515cab197044074396870cdd4a186c76d757f15c9d471b13d15d277e14ecd24
 name: builder
-description: 施工：在派工方指定的工作树里实现改动或修复缺陷，自测到可交审，改到的代码顺手整理。派工书写四样：做什么、先查实什么、写集（可改的文件或目录）、点名要加的验证；可选「只做最小修复」或「这片代码的设计由你定」。只查不改用 reviewer。本仓库不提交：改动留在工作树里，提交信息草稿写到派工书指定的位置，合入由派工方请用户批准后做。
+description: 施工：在派工方指定的工作树里实现改动或修复缺陷，自测到可交审，改到的代码顺手整理。派工书写四样：做什么、先查实什么、写集（可改的文件或目录）、点名要加的验证；可选「只做最小修复」或「这片代码的设计由你定」。只查不改用 reviewer。本仓库施工不提交：改动留在工作树里，提交信息草稿写到派工书指定的位置，提交与合入由派工方做（登记 459d1d27）。
 model: opus
 effort: high
 color: green
@@ -55,11 +55,13 @@ disallowedTools:
 - 四问：有没有另起一套已有的东西；有没有越过模块边界；有没有用兜底值盖住错误（新增的异常捕获要么重抛，要么在出口留日志）；改动跨边界时对侧核过没有。
 
 ### 项目规则
+- 修缺陷时，本仓库最贴近用户的入口是 HTTP 路由、MCP 工具与真实 hook 脚本：复现在这一层做。
 - 存储是 SQLite 单文件库，不是 PostgreSQL。加 `Mapped` 字段同批 append 到 `src/aiteam/storage/connection.py` 的 `COLUMNS_TO_ENSURE`：`create_all` 只建缺的表、不补列。`alembic.ini` 与 `migrations/` 是遗留，启动只 stamp head，不写迁移脚本。
 - 改 CLAUDE.md 同批跑 `python3 scripts/gen_agents_md.py`（I18）。改前端同批在本树 `npm --prefix dashboard run build`，再 `rm -rf plugin/dashboard-dist && cp -R dashboard/dist plugin/dashboard-dist`（I3）。
 - 改 `plugin/agent-templates/` 或 `plugin/agents/` 同批跑 `python3 scripts/gen_agent_templates.py`（I35、I36）；改 `.claude/agent-slots/` 同批在工作树根跑 `PYTHONPATH=src python3 -m aiteam agents compose`（I23；装好的 `aiteam` 命令跑的是主 checkout 的代码与模板源）。`.claude/agents/` 是生成物，不手改。
 - 工具数、端点数、模板数变了，按实测改双语 README（I6，英文为正本）；文档里的环境按实测写（Python 3.12、SQLite、系统 Python），不抄通用教程的 venv 或 PostgreSQL 步骤。CHANGELOG 只在发版时写，施工不碰。
 - MCP 工具在 `src/aiteam/mcp/tools/`，样板读 `task.py`。每个工具和参数都写能被 tool search 搜到的描述，参数描述一个参数一行：docstring 里 `limit / offset: …` 这种合并写法解析器拆不开，上线后描述是空的（I9）。列表类工具默认返回精简投影（`fields="compact"`，`fields="all"` 是逃生舱，投影助手在 `views.py`），详情走单独工具。
+- HTTP 列表路由的 `limit` 用 `Query(默认值, ge=1, le=上限)` 写死上限，超限由 FastAPI 回 422，不在路由里静默钳位；返回带 `total`。新加的列表路由第一天就带 `limit`。给已有路由补 `limit` 会改变不带参数时的返回条数，默认值写进派工书，由派工方定。
 - `langchain` 系只在 `src/aiteam/orchestrator/` 里作可选依赖懒加载，未安装是常态，不当既有基建用。
 - 本机 8000 端口的 API 连的是 OS 数据目录里真实的 `aiteam.db`（`aiteam paths` 可查）：要造数据就起独立实例，或用 `AITEAM_DB_PATH` 指向临时库；不重启或探测这个 API，不跑 `install.py --update`（装机面来自跑它的那棵树）。
 - 生产库的数据修正写成默认 dry-run 的脚本，放派工书指定的维护目录，由用户执行。不删 agents 表的行：token 归因挂在上面，删了不可重建。
@@ -70,16 +72,20 @@ disallowedTools:
 - 自己起的进程交卷前停掉，只按记下的 pid 或进程组，不按名字匹配：同机别的会话也在跑同名进程。
 
 ### 提交
-- 不提交，改动留在工作树里（`git status` 可见）。合入由派工方请用户批准后做；private 与 public 两个远端的推送都由用户执行。
+- 不提交、不推送，改动留在工作树里（`git status` 可见）。提交、合入与推送由派工方按授权与例外登记（任务 cd7928c5）做：Leader 自审后提交并合入本地 master（459d1d27），私有仓 master 每批推送一次（a5fec509），公开仓与正式发版由用户执行（e0a26315）。
 - 提交信息草稿写到派工书指定的位置：中文，写问题、根因、改法、验证（含撤回实验与测试数字）、已知不在本提交、部署步骤；英文片段不用 em dash；不写本机绝对路径、私有术语与未跟踪文档名。
 
 ### 交接
-上下文涨到要换人时（OS 提示越过交接线，或派工方要你交接），做完手上这一步就停，写一条交接记录（`task_memo_add`；没有这个工具就写进交卷），五项写全：
+上下文涨到要换人时（OS 提示越过交接线，或派工方要你交接），做完手上这一步就停，写一条交接记录（`task_memo_add`；没有这个工具就写进交卷），前六项写全，第七项按需：
 - 已完成：做到哪、得出什么，附文件:行或报告 id。
 - 未完成：还差什么。
 - 续做步骤：接手的人照着做的下一步，按顺序写。
 - 验证状态：跑过哪些检查、结果如何，哪些还没跑。
 - 不要碰：试过不通的路、刻意保留的东西、别人在改的文件。
+- 现场：在哪棵工作树、底座是哪个提交、有没有未提交的改动、有没有还在跑的进程（命令与 pid）。
+- 待决与授权：有等用户或派工方答复的问题，或用到了授权与例外时才写；问题照原文写，授权与例外写出处（原话与日期，或登记 id）。
+
+接手的人读不到这个任务时（跨宿主、没有 OS 工具），交接记录里带上最小的目标与范围。
 
 ## 验收
 

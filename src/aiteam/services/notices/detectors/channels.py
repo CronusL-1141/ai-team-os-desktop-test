@@ -1,26 +1,82 @@
-"""E10 channel_mention: someone mentioned this reader on a channel.
+"""E10 aggregates a session's unread inbox into one notice (channel-single-name §3.5).
 
-Reuses ``count_channel_unread`` (pure read, never advances a cursor). The model
-note carries what the old UserPromptSubmit hook injected: per channel the read
-call and the clear call with every argument filled in except ``last_read_at``,
-which must be the message the model actually read.
+The notice's clear call uses the current name from the same inbox read. A hook
+that arrives before an identity row exists can still see its host's old shared mail.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from aiteam.services.notices.detectors import DetectContext, Finding, Scope
+from aiteam.types import HarnessId
+
+if TYPE_CHECKING:
+    from aiteam.types import Notice
 
 MAX_CHANNELS = 3
 EXCERPT_CHARS = 80
 IDENT_CHARS = 80
+MENTION = "channel_mention"
+_HARNESS_BY_NOTICE_HOST = {"cc": HarnessId.CLAUDE_CODE, "codex": HarnessId.CODEX}
+
+
+@dataclass(frozen=True)
+class MentionInbox:
+    """A notice bound to a session, or a host's legacy inbox before identity registration."""
+
+    reader: str
+    session_id: str = ""
+
+    def prefix(self, project_id: str) -> str:
+        """A key's newest-message timestamp follows this inbox prefix."""
+        if self.session_id:
+            return f"{MENTION}_session:{project_id}:{self.session_id}:"
+        return f"{MENTION}_legacy:{self.reader}:{project_id}:"
+
+
+def legacy_mention_reader(host: str) -> str:
+    """The old shared name passed by this host's unread hook."""
+    from aiteam.api.channel_identity import shared_name_of
+
+    harness = _HARNESS_BY_NOTICE_HOST.get(host)
+    return shared_name_of(harness) if harness else ""
+
+
+async def prompt_mention_inbox(repo, *, host: str, session_id: str, project_id: str,
+                               hook_reader: str) -> MentionInbox | None:
+    """Select this prompt's session inbox or the hook's legacy shared reader."""
+    from aiteam.storage.channel_identities import ChannelIdentityStore
+
+    if not project_id:
+        return None
+    identity = await ChannelIdentityStore(repo.db_url).get(session_id) if session_id else None
+    if identity is not None and identity.project_id == project_id:
+        return MentionInbox(identity.name, session_id)
+    if hook_reader and hook_reader == legacy_mention_reader(host):
+        return MentionInbox(hook_reader)
+    return None
+
+
+def offered(row: Notice, inbox: MentionInbox | None, project_id: str) -> bool:
+    """Match E10 to the inbox chosen for the request; leave other entries to the ledger."""
+    return row.catalog_id != MENTION or (inbox is not None and row.key.startswith(inbox.prefix(project_id)))
 
 
 def _quote(value: object, limit: int) -> str:
     from aiteam.services.notices.render import clean_text
 
     return json.dumps(clean_text(value)[:limit], ensure_ascii=False)
+
+
+def _overflow(channels: list[dict], truncated: bool) -> list[str]:
+    hidden = len(channels) - MAX_CHANNELS
+    lines = [f"- {hidden} more channel(s) unread: channel_unread lists all of them"] if hidden > 0 else []
+    if truncated:
+        lines.append("- scan limit reached: the real count may be higher")
+    return lines
 
 
 def render_details(reader: str, project_id: str, channels: list[dict], truncated: bool) -> str:
@@ -38,47 +94,55 @@ def render_details(reader: str, project_id: str, channels: list[dict], truncated
             f"reader={json.dumps(reader)}, project_id={json.dumps(project_id)}, "
             "last_read_at=<created_at of the last message you read>)"
         )
-    hidden = len(channels) - MAX_CHANNELS
-    if hidden > 0:
-        lines.append(f"- {hidden} more channel(s) unread: channel_unread lists all of them")
-    if truncated:
-        lines.append("- scan limit reached: the real count may be higher")
-    return "\n".join(lines)
+    return "\n".join(lines + _overflow(channels, truncated))
 
 
 class ChannelMentionDetector:
-    """One key per reader, project and newest mention; a newer message is a new key."""
+    """One open E10 key per inbox. A newer message gets a fresh delivery key."""
 
     name = "channels"
-    catalog_ids = ("channel_mention",)
+    catalog_ids = (MENTION,)
     timing = frozenset({"prompt"})
     hosts = frozenset({"cc", "codex"})
     timeout_s = 0.3
 
     def applies(self, ctx: DetectContext) -> bool:
-        return bool(ctx.reader and ctx.project_id)
+        return bool(ctx.mention_inbox and ctx.project_id)
 
     def scope(self, ctx: DetectContext) -> Scope:
-        return Scope(prefixes=(f"channel_mention:{ctx.reader}:{ctx.project_id}:",))
+        inbox = ctx.mention_inbox
+        return Scope(prefixes=(inbox.prefix(ctx.project_id),), project_id=ctx.project_id) if inbox else Scope()
 
     async def detect(self, ctx: DetectContext) -> list[Finding]:
-        channels, truncated = await ctx.repo.count_channel_unread(ctx.reader, ctx.project_id)
-        channels = [entry for entry in channels if int(entry.get("count") or 0) > 0]
-        if not channels:
+        inbox = ctx.mention_inbox
+        if inbox is None:
             return []
-        latest = channels[0]
-        latest_at = max(entry["latest_at"] for entry in channels)
-        stamp = latest_at.isoformat() if hasattr(latest_at, "isoformat") else str(latest_at)
-        return [Finding(
-            catalog_id="channel_mention",
-            key=f"channel_mention:{ctx.reader}:{ctx.project_id}:{stamp}",
-            params={
-                "sender": latest.get("latest_sender") or "?",
-                "channel": latest.get("channel") or "?",
-                "n": sum(int(entry.get("count") or 0) for entry in channels),
-                "details": render_details(ctx.reader, ctx.project_id, channels, truncated),
-            },
-            project_id=ctx.project_id,
-            # The reader belongs to the exit hook of this host (leader-cc, leader-codex).
-            host=ctx.host,
-        )]
+        if inbox.session_id:
+            channels, truncated, reader = await ctx.repo.count_inbox_unread(
+                "", ctx.project_id, session_id=inbox.session_id,
+            )
+        else:
+            reader = inbox.reader
+            channels, truncated = await ctx.repo.count_channel_unread(reader, ctx.project_id)
+        channels = [entry for entry in channels if int(entry.get("count") or 0) > 0]
+        return [_finding(ctx, inbox, reader, channels, truncated)] if channels else []
+
+
+def _finding(ctx: DetectContext, inbox: MentionInbox, reader: str,
+             channels: list[dict], truncated: bool) -> Finding:
+    latest = max(channels, key=lambda entry: entry["latest_at"])
+    latest_at = latest["latest_at"]
+    stamp = latest_at.isoformat() if hasattr(latest_at, "isoformat") else str(latest_at)
+    multi = len(channels) > 1
+    params: dict[str, object] = {
+        "channel": latest.get("channel") or "?",
+        "channel_count": len(channels),
+        "n": sum(int(entry.get("count") or 0) for entry in channels),
+        "latest_sender" if multi else "sender": latest.get("latest_sender") or "?",
+        "details": render_details(reader, ctx.project_id, channels, truncated),
+    }
+    return Finding(
+        catalog_id=MENTION, key=inbox.prefix(ctx.project_id) + stamp, params=params,
+        variant="multi" if multi else "", project_id=ctx.project_id, session_id=inbox.session_id,
+        host=ctx.host,
+    )

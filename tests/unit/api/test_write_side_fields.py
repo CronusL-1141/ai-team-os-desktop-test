@@ -26,8 +26,10 @@ from aiteam.api.event_bus import EventBus
 from aiteam.api.hook_translator import HookTranslator
 from aiteam.memory.store import MemoryStore
 from aiteam.orchestrator.team_manager import TeamManager
+from aiteam.storage.channel_identities import ChannelIdentityStore
 from aiteam.storage.connection import close_db
 from aiteam.storage.repository import StorageRepository
+from aiteam.types import ChannelSessionIdentity, HarnessId
 
 RLO, ZWSP, ESC = chr(0x202E), chr(0x200B), chr(0x1B)
 _counter = [0]
@@ -64,7 +66,7 @@ def env(tmp_path):
         yield
 
     app.router.lifespan_context = no_lifespan
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     project = client.post("/api/projects", json={"name": "fields", "root_path": str(tmp_path)}).json()["data"]
     team = make_team({"name": "fields-team", "project_id": project["id"]})
     task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "t"}).json()["data"]
@@ -72,11 +74,8 @@ def env(tmp_path):
     agent = client.post(f"/api/teams/{team['id']}/agents", json={"name": "ag", "role": "worker"}).json()["data"]
     briefing = client.post("/api/leader-briefings", json={"title": "b", "project_id": project["id"]}).json()
     issue = client.post(f"/api/teams/{team['id']}/issues", json={"title": "iss"}).json()
-    job = client.post("/api/scheduler", json={"name": "job", "interval_seconds": 300,
-                                               "action_type": "wake_agent"}).json()
     ids = {"pid": project["id"], "tid": team["id"], "task": task["id"], "mid": meeting["id"],
-           "aid": agent["id"], "bid": briefing["id"], "iid": (issue.get("data") or issue)["id"],
-           "sid": (job.get("data") or job)["id"]}
+           "aid": agent["id"], "bid": briefing["id"], "iid": (issue.get("data") or issue)["id"]}
     yield client, database, ids
     loop.run_until_complete(close_db())
     deps._repository = deps._memory_store = deps._event_bus = deps._manager = deps._hook_translator = None
@@ -142,16 +141,11 @@ SINGLE_LINE = [
      lambda v: {"agent_id": "a1", "agent_name": v, "content": "c"}),
     ("channel.sender", "POST", "/api/channels/team:fields/messages",
      lambda v: {"sender": v, "content": "c", "project_id": "{pid}"}),
-    ("channel.mentions", "POST", "/api/channels/team:fields/messages",
-     lambda v: {"sender": "s", "content": "c", "mentions": [v], "project_id": "{pid}"}),
     ("memo.author", "POST", "/api/tasks/{task}/memo", lambda v: {"content": "c", "author": v}),
     ("report.topic", "POST", "/api/reports", lambda v: {"author": "a", "topic": v, "content": "c"}),
     ("report.author", "POST", "/api/reports", lambda v: {"author": v, "topic": "t", "content": "c"}),
     # Beyond the decision's list, same classes (Leader 09-27): names and one-liners.
     ("agent.role", "POST", "/api/teams/{tid}/agents", lambda v: {"name": "role-" + v[3:7], "role": v}),
-    ("scheduler.name", "POST", "/api/scheduler",
-     lambda v: {"name": v, "interval_seconds": 300, "action_type": "wake_agent"}),
-    ("scheduler_update.name", "PUT", "/api/scheduler/{sid}", lambda v: {"name": v}),
 ]
 
 LONG_TEXT = [
@@ -182,9 +176,6 @@ LONG_TEXT = [
     ("phase.description", "POST", "/api/projects/{pid}/phases", lambda v: {"name": "ph", "description": v}),
     ("agent.system_prompt", "POST", "/api/teams/{tid}/agents",
      lambda v: {"name": "sp-" + v[3:7], "role": "worker", "system_prompt": v}),
-    ("scheduler.description", "POST", "/api/scheduler",
-     lambda v: {"name": "j", "interval_seconds": 300, "action_type": "wake_agent", "description": v}),
-    ("scheduler_update.description", "PUT", "/api/scheduler/{sid}", lambda v: {"description": v}),
     ("issue_status.resolution", "PUT", "/api/issues/{iid}/status",
      lambda v: {"status": "investigating", "resolution": v}),
 ]
@@ -208,6 +199,27 @@ def test_single_line_fields_are_stored_cleaned(case, env):
     for text in stored:
         assert _clean(token) in text, f"{label}: stored {text[:120]!r}"
         assert RLO not in text and ZWSP not in text and ESC not in text
+
+
+def test_channel_mentions_are_cleaned_before_address_validation_and_storage(env):
+    client, database, ids = env
+    reader = _token() + "-reader"
+    identity = ChannelSessionIdentity(
+        session_id="reader-session", harness=HarnessId.CLAUDE_CODE,
+        project_id=ids["pid"], base_name=reader,
+    )
+    store = ChannelIdentityStore(deps._repository.db_url)
+    assert asyncio.get_event_loop().run_until_complete(store.create(identity)) == "created"
+
+    resp = client.post("/api/channels/team:fields/messages", json={
+        "sender": "s", "content": "c", "mentions": [f"{RLO}{ZWSP} @{reader}\n{ESC}"],
+        "project_id": ids["pid"],
+    })
+    assert resp.status_code == 201, resp.text
+    with sqlite3.connect(database) as conn:
+        (mentions,) = conn.execute("SELECT mentions FROM channel_messages WHERE id = ?",
+                                   (resp.json()["data"]["id"],)).fetchone()
+    assert json.loads(mentions) == [f"@{reader}"]
 
 
 @pytest.mark.parametrize("case", LONG_TEXT, ids=[c[0] for c in LONG_TEXT])

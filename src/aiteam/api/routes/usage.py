@@ -13,6 +13,9 @@
   **不读 agents 表的 token 五列** —— 那张卡豁免于覆盖率闸，代价就是数据只能来自
   单次解析；从聚合视图取数会让豁免变成绕过闸门的后门。
 
+``/series`` 是「用量概览」页的取数口：分时账本按本机的天或小时汇总，数值与每一步的
+状态、各宿主的计量起点同层返回（docs/usage-overview-design.md §5）。
+
 **只读**：本模块不写任何表，也不触发任何采集。按需触发、零新增守护（P3）。
 """
 
@@ -25,17 +28,21 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from aiteam.api import usage_probe
 from aiteam.api.deps import get_repository
+from aiteam.api.schemas import APIResponse
+from aiteam.api.series_query import series_query
 from aiteam.clock import utc_now
-from aiteam.services import codex_rollout_usage
+from aiteam.services import codex_rollout_usage, usage_series
 from aiteam.storage.repository import ANY_HARNESS, StorageRepository
 from aiteam.types import (
     AttributionScope,
     DispatchPopulation,
     HarnessId,
     RouteSurface,
+    SeriesQuery,
     TokenAttribution,
     TokenMetric,
     UsageCoverageReport,
+    UsageSeries,
 )
 
 logger = logging.getLogger(__name__)
@@ -232,6 +239,20 @@ async def sample_unattributed_dispatches(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"success": True, "data": data}
+
+
+@router.get("/series", response_model=APIResponse[UsageSeries])
+async def get_usage_series(
+    query: SeriesQuery = Depends(series_query),
+    repo: StorageRepository = Depends(get_repository),
+) -> APIResponse[UsageSeries]:
+    """用量随时间的走势：分时账本按本机的天或小时汇总（docs/usage-overview-design.md §5）。
+
+    四层分列、没有合计字段；每一步带状态，分得开「没用」「没测到」「只测到一部分」
+    「还没开始记录」。按日期累计，与额度窗口和重置无关。天与小时按服务所在机器的时区划，
+    返回的就是本地日期与本地钟点，调用方不要再换算。
+    """
+    return APIResponse(data=await usage_series.usage_series(repo.db_url, query, now=utc_now()))
 
 
 @router.get("/probe")

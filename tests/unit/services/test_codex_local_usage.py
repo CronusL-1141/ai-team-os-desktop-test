@@ -1,89 +1,37 @@
-"""Provider mapping primitives shared by the journal projection and the local binding.
-
-The counting rules that used to live in the raw log reader are covered from
-native logs through the journal in ``test_codex_usage_projection``.
-"""
+"""What every reader of Codex's own JSON lines shares: no guessed clock, no silently dropped key."""
 
 from __future__ import annotations
 
-import os
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, datetime
 
 import pytest
 
-from aiteam.services import codex_local_usage as reader
+from aiteam.services.codex_local_usage import parse_usage_time
+from aiteam.services.codex_usage_records import decode_line
+from aiteam.types import CodexUsageContext
 
-START = datetime(2026, 9, 14, 10, tzinfo=UTC)
-END = START + timedelta(minutes=10)
-
-
-def alias_config(home: Path, *, alias: str = "decitron", minute: int = -5, extra: str = "",
-                 endpoint: str = "https://chatgpt.com/backend-api/codex",
-                 login: str = "chatgpt", requires_auth: str = "true", wire_api: str = "responses") -> Path:
-    target = home / "config.toml"
-    target.write_text(
-        f'forced_login_method = "{login}"\n[model_providers.{alias}]\n'
-        f'base_url = "{endpoint}"\nrequires_openai_auth = {requires_auth}\n'
-        f'wire_api = "{wire_api}"\n{extra}', encoding="utf-8",
-    )
-    timestamp = START.timestamp() + minute * 60
-    os.utime(target, (timestamp, timestamp))
-    return target
+RECORD = ('{"type":"token_usage_record","timestamp":"%s","payload":{"response_id":"r-1",'
+          '"usage":{"input_tokens":3,"output_tokens":1}}}')
 
 
-def test_mapping_digest_ignores_unrelated_fields_and_provider_order(tmp_path):
-    config = alias_config(tmp_path, extra='supports_websockets = true\nname = "Original name"\n')
-    expected = reader.local_provider_mapping_digest(tmp_path)
-    config.write_text(
-        'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
-        '[model_providers.unused]\nbase_url = "https://example.org/v1"\n'
-        '[model_providers.decitron]\nname = "Renamed"\nwire_api = "responses"\n'
-        'requires_openai_auth = true\nsupports_websockets = false\n'
-        'base_url = "https://chatgpt.com/backend-api/codex"\n'
-        '[mcp_servers.example]\nurl = "http://localhost:8000/mcp"\n'
-    )
-    assert reader.local_provider_mapping_digest(tmp_path) == expected
+def decoded(line: str) -> dict:
+    return decode_line(line.encode(), CodexUsageContext())[1].observation
 
 
-@pytest.mark.parametrize("change", [
-    'model_provider = "decitron"\n',
-    'model_provider = "custom"\n',
-    '[model_providers.openai]\nbase_url = "https://example.org/v1"\n',
-    '[model_providers.openai]\nhttp_headers = { Authorization = "synthetic-fixture" }\n',
-])
-def test_mapping_digest_tracks_selected_provider_and_native_override(tmp_path, change):
-    config = alias_config(tmp_path)
-    expected = reader.local_provider_mapping_digest(tmp_path)
-    current = config.read_text()
-    config.write_text(current + change if change.startswith("[") else change + current)
-    assert reader.local_provider_mapping_digest(tmp_path) != expected
+def test_a_stated_offset_is_converted_and_a_bare_time_is_not_taken_for_anyones_clock():
+    assert decoded(RECORD % "2026-09-14T10:00:00+08:00")["occurred_at"] == datetime(2026, 9, 14, 2, tzinfo=UTC)
+    bare = decoded(RECORD % "2026-09-14T10:00:00")
+    assert bare["occurred_at"] is None and "invalid_timestamp" in bare["diagnostics"]
 
 
-def test_mapping_digest_tracks_login_even_without_aliases(tmp_path):
-    config = tmp_path / "config.toml"
-    config.write_text('forced_login_method = "chatgpt"\n')
-    expected = reader.local_provider_mapping_digest(tmp_path)
-    config.write_text('forced_login_method = "api"\n')
-    assert reader.local_provider_mapping_digest(tmp_path) != expected
+@pytest.mark.parametrize("value", [None, 1789000000, "", "yesterday", "2026-09-14", "2026-09-14T10:00:00"])
+def test_anything_but_an_iso_time_with_its_offset_is_refused(value):
+    with pytest.raises(ValueError):
+        parse_usage_time(value)
 
 
-def test_local_binding_includes_mapping_digest_and_only_stats_auth(tmp_path, monkeypatch):
-    from aiteam.services import local_plan_capture
-
-    (tmp_path / "sessions").mkdir()
-    (tmp_path / "auth.json").write_text("synthetic-auth-content-must-not-be-read")
-    alias_config(tmp_path)
-    original_open = os.open
-
-    def guarded_open(path, *args, **kwargs):
-        assert Path(path).name != "auth.json"
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr(os, "open", guarded_open)
-    real = local_plan_capture._local_source()
-    monkeypatch.setattr(local_plan_capture, "local_provider_mapping_digest", lambda root: "different-mapping")
-    changed = local_plan_capture._local_source()
-    assert real[0] == changed[0] == tmp_path
-    assert real[1] != changed[1]
+def test_a_repeated_key_is_refused_instead_of_keeping_its_last_value():
+    line = RECORD % "2026-09-14T10:00:00Z"
+    assert decoded(line)["diagnostics"] != ["invalid_json"]
+    repeated = line.replace('"input_tokens":3', '"input_tokens":3,"input_tokens":9')
+    assert decoded(repeated)["diagnostics"] == ["invalid_json"]

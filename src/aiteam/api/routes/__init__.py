@@ -10,15 +10,17 @@ from aiteam.api.routes.agents_config import router as agents_config_router
 from aiteam.api.routes.analytics import router as analytics_router
 from aiteam.api.routes.assets import router as assets_router
 from aiteam.api.routes.briefings import router as briefings_router
+from aiteam.api.routes.channel_identities import router as channel_identities_router
+from aiteam.api.routes.channel_wake import router as channel_wake_router
 from aiteam.api.routes.channels import router as channels_router
 from aiteam.api.routes.context import router as context_router
 from aiteam.api.routes.decisions import router as decisions_router
+from aiteam.api.routes.desktop import router as desktop_router
 from aiteam.api.routes.ecosystem import router as ecosystem_router
 from aiteam.api.routes.events import router as events_router
 from aiteam.api.routes.execution import router as execution_router
 from aiteam.api.routes.external_exec import router as external_exec_router
 from aiteam.api.routes.feedback import router as feedback_router
-from aiteam.api.routes.fleet import router as fleet_router
 from aiteam.api.routes.health import router as health_router
 from aiteam.api.routes.hooks import router as hooks_router
 from aiteam.api.routes.links import router as links_router
@@ -33,11 +35,12 @@ from aiteam.api.routes.memory_reconcile import router as memory_reconcile_router
 from aiteam.api.routes.models import router as models_router
 from aiteam.api.routes.notices import router as notices_router
 from aiteam.api.routes.pricing import router as pricing_router
+from aiteam.api.routes.pricing_usage import router as pricing_usage_router
 from aiteam.api.routes.projects import router as projects_router
 from aiteam.api.routes.prompt_registry import router as prompt_registry_router
 from aiteam.api.routes.reports import router as reports_router
-from aiteam.api.routes.scheduler import router as scheduler_router
 from aiteam.api.routes.search import router as search_router
+from aiteam.api.routes.session_launch import router as session_launch_router
 from aiteam.api.routes.settings import router as settings_router
 from aiteam.api.routes.sync import router as sync_router
 from aiteam.api.routes.system import router as system_router
@@ -48,7 +51,7 @@ from aiteam.api.routes.teams import router as teams_router
 from aiteam.api.routes.templates import router as templates_router
 from aiteam.api.routes.tools import router as tools_router
 from aiteam.api.routes.usage import router as usage_router
-from aiteam.api.routes.wake import router as wake_router
+from aiteam.api.routes.usage_transfer import router as usage_transfer_router
 from aiteam.api.routes.watchdog import router as watchdog_router
 from aiteam.api.routes.workflows import router as workflows_router
 from aiteam.api.routes.ws import router as ws_router
@@ -66,6 +69,7 @@ ROUTERS: tuple[APIRouter, ...] = (
     task_memo_router,
     events_router,
     decisions_router,
+    desktop_router,
     meetings_router,
     activities_router,
     memory_router,
@@ -82,7 +86,6 @@ ROUTERS: tuple[APIRouter, ...] = (
     agent_templates_router,
     agents_config_router,
     templates_router,
-    scheduler_router,
     ws_router,
     reports_router,
     links_router,
@@ -91,16 +94,19 @@ ROUTERS: tuple[APIRouter, ...] = (
     briefings_router,
     prompt_registry_router,
     settings_router,
+    session_launch_router,
+    channel_identities_router,
+    channel_wake_router,
     channels_router,
-    wake_router,
-    fleet_router,
     watchdog_router,
     ecosystem_router,
     workflows_router,
     execution_router,
     tools_router,
     usage_router,
+    usage_transfer_router,
     pricing_router,
+    pricing_usage_router,
     account_usage_router,
     external_exec_router,
     sync_router,

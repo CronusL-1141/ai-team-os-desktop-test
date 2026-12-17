@@ -17,13 +17,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event, update
 
 from aiteam.clock import utc_now
-from aiteam.storage.connection import close_db
+from aiteam.storage.connection import close_db, get_engine, get_session
+from aiteam.storage.models import ChannelReadCursorModel
 from aiteam.storage.repository import StorageRepository
 
 PROJ = "proj-alpha"
@@ -203,6 +206,32 @@ async def test_advance_only_covers_what_was_actually_read(file_repo):
     assert rows[0]["latest_excerpt"] == "第二条"
 
 
+async def test_ack_waiting_for_an_uncommitted_delivery_cannot_reverse_it(file_repo):
+    """回合先写最新水位，清零请求同时赶到，较旧的清零不能覆盖回合。"""
+    repo, _ = file_repo
+    now = utc_now()
+    latest = now + timedelta(seconds=2)
+    await repo.set_channel_cursor("leader-cc", CHAN, PROJ, now)
+    waiting = asyncio.Event()
+    engine = get_engine(repo.db_url).sync_engine
+
+    def first_write(_conn, _cursor, statement, *_):
+        if statement.startswith(("BEGIN IMMEDIATE", "UPDATE", "INSERT")):
+            waiting.set()
+
+    async with get_session(repo.db_url) as session:
+        await session.execute(update(ChannelReadCursorModel).values(last_read_at=latest))
+        event.listen(engine, "before_cursor_execute", first_write)
+        try:
+            ack = asyncio.create_task(repo.set_channel_cursor("leader-cc", CHAN, PROJ, now + timedelta(seconds=1)))
+            await asyncio.wait_for(waiting.wait(), timeout=10)
+        finally:
+            event.remove(engine, "before_cursor_execute", first_write)
+    cursor, advanced = await ack
+    assert not advanced and cursor.last_read_at == latest
+    assert (await repo.get_channel_cursor("leader-cc", CHAN, PROJ)).last_read_at == latest
+
+
 async def test_cursor_is_monotonic(file_repo):
     """水位不回退：给个更早的时间戳应当 noop，否则已读会重新变未读。"""
     repo, db_file = file_repo
@@ -292,19 +321,6 @@ async def test_newer_lookalikes_cannot_crowd_out_a_real_match(file_repo, monkeyp
 
     got = await repo.list_channel_mentions("leader-cc")
     assert [m.content for m in got] == ["真的找你"]
-
-
-async def test_new_mentions_since_also_resists_crowding(file_repo, monkeypatch):
-    repo, _ = file_repo
-    import aiteam.storage.repository as repo_mod
-
-    base = utc_now() - timedelta(minutes=5)
-    await _send(repo, sender="leader-codex", mentions=["leader-cc"], content="真的找你")
-    await _send(repo, sender="leader-codex", mentions=["leader-cc-2"], content="干扰1")
-    await _send(repo, sender="leader-codex", mentions=["leader-cc-3"], content="干扰2")
-
-    monkeypatch.setattr(repo_mod, "_MENTION_SCAN_CAP", 2)
-    assert await repo.count_new_mentions_since("leader-cc", PROJ, base) == 1
 
 
 async def test_malformed_mentions_rows_do_not_break_scanning(file_repo):

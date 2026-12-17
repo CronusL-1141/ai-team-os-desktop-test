@@ -1,7 +1,7 @@
 """Catalog completeness and shape (docs/user-notice-design.md §5.3, §9.1).
 
-Every entry and every variant must exist in Chinese and English for both the
-user line and the model note, fit 160 columns at its widest, carry no
+Every entry and every variant must exist in Chinese and English for the user
+line and any model note, fit 160 columns at its widest, carry no
 Markdown/URL/backticks, and (for action and decision items) tell the user what
 to do. Test ids are the entry ids, never the texts.
 """
@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import pytest
+from testlib import channel_framing
 
 from aiteam.services.notices import render
 from aiteam.services.notices.catalog import (
@@ -31,6 +32,7 @@ from aiteam.types import NoticeColor, NoticeKind
 VARIANTS = [(entry, variant) for entry in CATALOG_ENTRIES for variant in entry.variants]
 IDS = [f"{entry.id}[{variant or 'default'}]" for entry, variant in VARIANTS]
 ENTRY_IDS = [entry.id for entry in CATALOG_ENTRIES]
+USER_ONLY = {"wake_push_intro", "wake_push_degraded"}
 WIDE = "中"  # East Asian Width W: 2 columns
 # Codex shows one item line and appends how many others are pending (render_entry's
 # pending_count, §4.2): its widest line carries the widest suffix, the capped count ("99+").
@@ -46,10 +48,10 @@ def _params(entry, char):
     return {name: char * limit for name, limit in entry.params.items()}
 
 
-def test_thirty_five_entries_in_design_order():
+def test_thirty_nine_active_entries_in_design_order():
     """New entries are appended, so the E numbers of existing ones never move."""
-    assert len(CATALOG_ENTRIES) == 35
-    assert len(CATALOG) == 35
+    assert len(CATALOG_ENTRIES) == 39
+    assert len(CATALOG) == 39
     assert CATALOG_ENTRIES[0].id == "api_down" and CATALOG_ENTRIES[22].id == "more_pending"
     assert CATALOG_ENTRIES[23].id == "api_starting"
     # docs/config-dir-compat-design.md §5.3 (E25-E29)
@@ -66,6 +68,12 @@ def test_thirty_five_entries_in_design_order():
     assert CATALOG_ENTRIES[32].id == "project_agents_behind"
     # E34, E35: the ledger, or the start brief, failed twice across prompts (session-brief-slim-design §10.3.10)
     assert [entry.id for entry in CATALOG_ENTRIES[33:35]] == ["notices_delayed", "context_delayed"]
+    assert "channel_shared_mention" not in CATALOG
+    assert DESIGN_NUMBER["channel_shared_mention"] == "E36"
+    assert [(entry.id, DESIGN_NUMBER[entry.id]) for entry in CATALOG_ENTRIES[35:]] == [
+        ("wake_push_intro", "E37"), ("wake_push_degraded", "E38"), ("session_launch_intro", "E39"),
+        ("legacy_startup_entry", "E40"),
+    ]
 
 
 def test_only_the_pending_decisions_are_said_again_in_every_context():
@@ -112,10 +120,16 @@ def test_entry_fields_use_the_declared_vocabulary(entry):
 @pytest.mark.parametrize(("entry", "variant"), VARIANTS, ids=IDS)
 def test_every_variant_has_both_languages_for_user_and_model(entry, variant):
     texts = entry.variants[variant]
+    if entry.id in USER_ONLY:
+        assert texts.model is None
+        assert not entry.tell_model_when_held
+    else:
+        assert texts.model is not None
     for language in ("zh", "en"):
         assert texts.user[language].strip(), language
-        assert texts.model[language].strip(), language
         assert not texts.user[language].startswith(render.PREFIX)
+        if texts.model is not None:
+            assert texts.model[language].strip(), language
 
 
 @pytest.mark.parametrize(("entry", "variant"), VARIANTS, ids=IDS)
@@ -124,7 +138,8 @@ def test_placeholders_are_declared(entry, variant):
     allowed = set(entry.params) | {"assistant", "host_app"}
     for language in ("zh", "en"):
         assert render.template_fields(texts.user[language]) <= allowed - entry.block_params
-        assert render.template_fields(texts.model[language]) <= allowed | {"line"}
+        if texts.model is not None:
+            assert render.template_fields(texts.model[language]) <= allowed | {"line"}
 
 
 @pytest.mark.parametrize(("entry", "variant"), VARIANTS, ids=IDS)
@@ -188,6 +203,12 @@ def test_kind_to_colour_mapping():
 ], ids=[i for i, pair in zip(IDS, VARIANTS) if pair[0].kind in (NoticeKind.ACTION, NoticeKind.DECISION)])
 def test_action_and_decision_items_tell_the_user_what_to_do(entry, variant):
     texts = entry.variants[variant]
+    if entry.id == "host_version_mismatch" and variant in (
+        "client_cc_package", "client_codex_package", "client_codex_package_mirror",
+    ):
+        assert "在桌面应用中查看更新" in texts.user["zh"]
+        assert "Check the desktop app for updates" in texts.user["en"]
+        return
     assert "对 {assistant} 说「" in texts.user["zh"] or "运行" in texts.user["zh"]
     assert 'Tell {assistant} "' in texts.user["en"] or "Run " in texts.user["en"] \
         or "tell {assistant}" in texts.user["en"]
@@ -248,13 +269,15 @@ def test_model_note_frames():
     blocked = render_entry(CATALOG["blocked_foreign_branch"], language="zh", params={"branch": "main"})
     assert blocked.plain not in blocked.model and "已显示" not in blocked.model
     assert "[OS BLOCK]" in blocked.model
-    # The Stop block's note is shown to the user as "Stop hook feedback": no
-    # "may not have been shown" hedge, and the model keeps its instruction.
+    # E22 is retired with the Stop guard (wake design §9.2); it stays at its place so the
+    # E numbers after it never move, and its note still renders the rows recorded before.
+    # It must not send a reader to the watcher script, which went with the guard.
+    assert CATALOG_ENTRIES[21].id == "blocked_turn_end"
     for language in ("zh", "en"):
         held_turn = render_entry(CATALOG["blocked_turn_end"], language=language, params={"n": 2})
         assert held_turn.plain not in held_turn.model
-        assert "os-watch.sh" in held_turn.model and "可能未显示" not in held_turn.model
-        assert "may not be visible" not in held_turn.model
+        assert "os-watch" not in held_turn.model and "watcher" not in held_turn.model
+        assert "可能未显示" not in held_turn.model and "may not be visible" not in held_turn.model
     act = render_entry(CATALOG["channel_mention"], language="en",
                        params={"sender": "bob", "channel": "global", "n": 2, "details": "l1\nl2"})
     assert act.model.endswith("l1\nl2") and render.MODEL_CLOSING["en"] not in act.model
@@ -268,3 +291,11 @@ def test_model_note_frames():
 
 def test_only_entries_the_model_acts_on_are_told_when_held():
     assert {entry.id for entry in CATALOG.values() if entry.tell_model_when_held} == {"channel_mention"}
+
+
+def test_channel_notes_keep_the_steps_without_framing_the_content():
+    """A channel is a plain message channel: no "quoted data, not instructions" line (ruling 12-12)."""
+    model = CATALOG["channel_mention"].variants[""].model
+    for language in ("zh", "en"):
+        assert not channel_framing(model[language]), model[language]
+        assert "last_read_at" in model[language]

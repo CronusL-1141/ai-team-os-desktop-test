@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import runpy
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -50,6 +50,12 @@ class ProcessIdentity:
         assert process.cwd() == str(cwd)
         return cls(pid, process.create_time(), tuple(process.cmdline()), str(cwd))
 
+    @classmethod
+    def capture_gated(cls, process: subprocess.Popen, cwd: Path) -> ProcessIdentity:
+        # Popen may return before Linux publishes argv. The child waits for START after this reply.
+        assert _read_rpc(process, timeout=MCP_INITIALIZE_GUARD_S) == {"ready_pid": process.pid}
+        return cls.capture(process.pid, cwd)
+
     def live(self) -> psutil.Process | None:
         try:
             process = psutil.Process(self.pid)
@@ -57,11 +63,19 @@ class ProcessIdentity:
             if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
                 return None
             assert process.uids().real == os.getuid()
-            assert tuple(process.cmdline()) == self.command
+            command = tuple(process.cmdline())
+            # Linux can clear the command line before the process becomes a zombie.
+            if not command:
+                return None
+            assert command == self.command
             assert process.cwd() == self.cwd
             return process
         except psutil.NoSuchProcess:
             return None
+
+    def exited(self) -> bool:
+        # An exiting process with no command line can still hold the fixture's cwd.
+        return self.live() is None and not _running(self.pid)
 
 
 def _wait_for(predicate, timeout: float = 10.0) -> bool:
@@ -71,15 +85,6 @@ def _wait_for(predicate, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.1)
     return bool(predicate())
-
-
-def _access_count(log: Path, method: str, path: str, status: int) -> int:
-    # debug.log retains method/path/status, but deliberately removes every query.
-    pattern = re.compile(
-        r'uvicorn\.access INFO \S+ - "' + re.escape(f"{method} {path}")
-        + r' HTTP/[^"\s]+" ' + str(status) + r"$"
-    )
-    return sum(bool(pattern.search(line)) for line in log.read_text().splitlines())
 
 
 def _request(port: int, path: str, *, post: bool = False) -> dict | None:
@@ -98,14 +103,14 @@ def _request(port: int, path: str, *, post: bool = False) -> dict | None:
 
 
 def _stop_owned(identity: ProcessIdentity | None) -> None:
-    if identity is None or identity.live() is None:
+    if identity is None:
         return
-    identity.live().send_signal(signal.SIGTERM)
-    if not _wait_for(lambda: identity.live() is None, 8):
-        process = identity.live()
-        if process is not None:
+    if (process := identity.live()) is not None:
+        process.send_signal(signal.SIGTERM)
+    if not _wait_for(identity.exited, 8):
+        if (process := identity.live()) is not None:
             process.send_signal(signal.SIGKILL)
-        assert _wait_for(lambda: identity.live() is None, 5)
+        assert _wait_for(identity.exited, 5)
 
 
 def _running(pid: int) -> bool:
@@ -173,24 +178,6 @@ def _assert_stdin_is_devnull(identity: ProcessIdentity) -> None:
     assert identity.live() is not None
 
 
-def _has_tcp_peer(identity: ProcessIdentity, port: int, peer_port: int) -> bool:
-    process = identity.live()
-    assert process is not None
-    if sys.platform == "linux":
-        return any(
-            connection.status == psutil.CONN_ESTABLISHED
-            and connection.laddr.port == port and connection.raddr.port == peer_port
-            for connection in process.net_connections(kind="tcp")
-        )
-    lsof = "/usr/sbin/lsof" if sys.platform == "darwin" else "lsof"
-    result = subprocess.run(
-        [lsof, "-nP", "-a", "-p", str(identity.pid), "-iTCP", "-sTCP:ESTABLISHED", "-Fn"],
-        capture_output=True, text=True, timeout=5, check=False,
-    )
-    assert result.returncode in (0, 1), result.stderr
-    return f"n127.0.0.1:{port}->127.0.0.1:{peer_port}" in result.stdout.splitlines()
-
-
 def _initialize_mcp(
     parent: subprocess.Popen, *, mcp: ProcessIdentity | None = None, stderr_log: Path | None = None,
 ) -> None:
@@ -244,34 +231,30 @@ def _send_rpc(process: subprocess.Popen, message: dict) -> None:
     process.stdin.flush()
 
 
-def _read_rpc(process: subprocess.Popen) -> dict:
+def _read_rpc(process: subprocess.Popen, *, timeout: float = 5) -> dict:
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
-        assert selector.select(timeout=5), "MCP response timed out"
+        assert selector.select(timeout=timeout), "MCP response timed out"
         return json.loads(process.stdout.readline())
 
 
 def _launch_mcp(port: int, start_path: str) -> None:
+    from aiteam import runtime
     from aiteam.mcp import _autostart
+    from aiteam.paths import api_url_for
+    from aiteam.runtime import identity, provider
 
     isolated = Path.cwd()
-    for value in (_autostart._PID_FILE, _autostart._STARTUP_LOCK_FILE,
-                  _autostart._debug_log_dir(), os.environ["AITEAM_DB_PATH"]):
+    for value in (identity.pid_record_path(), provider.current().code_root, os.environ["AITEAM_DB_PATH"]):
         assert Path(value).is_relative_to(isolated)
     assert Path.home().is_relative_to(isolated)
     assert port != 8000 and "AITEAM_API_URL" not in os.environ
     _autostart._DEFAULT_PORT = port
-    _autostart._save_api_port(port)
-
-    def refuse_occupant_kill(*args, **kwargs):
-        raise AssertionError("Never signal an unowned port occupant")
-
-    _autostart._kill_port_occupant = refuse_occupant_kill
     if start_path == "restart":
-        from aiteam.mcp.tools.infra import _restart_spawn_on_port
-
-        result = _restart_spawn_on_port(_autostart, port)
-        assert result["success"], result
+        first = runtime.ensure(capability="api", default_port=port, timeout=API_BOOT_GUARD_S)
+        assert first.ok and first.started, first
+        restarted = runtime.apply("restart", url=api_url_for(port), timeout=API_BOOT_GUARD_S)
+        assert restarted.ok and restarted.pid != first.pid, restarted
     runpy.run_module("aiteam.mcp.server", run_name="__main__")
 
 
@@ -292,7 +275,9 @@ def _finish_parent(parent: subprocess.Popen, identity: ProcessIdentity | None) -
 
 
 @contextmanager
-def _isolated_mcp(tmp_path: Path, start_path: str, extra_env: dict[str, str] | None = None):
+def _isolated_mcp(
+    tmp_path: Path, start_path: str, extra_env: dict[str, str] | None = None, *, blocking_tool: bool = False,
+):
     for directory in ("home", "tmp", "data"):
         (tmp_path / directory).mkdir()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
@@ -300,10 +285,22 @@ def _isolated_mcp(tmp_path: Path, start_path: str, extra_env: dict[str, str] | N
         port = reservation.getsockname()[1]
     assert port != 8000
     (tmp_path / "home" / ".aiteam").mkdir(parents=True, exist_ok=True)  # the API never starts without one
+    code_root = tmp_path / "src"
+    # The shared launcher sets its working directory from the selected installation.
+    # Keep that installation inside the test's process cleanup boundary.
+    shutil.copytree(ROOT / "src" / "aiteam", code_root / "aiteam", ignore=shutil.ignore_patterns("__pycache__"))
+    if blocking_tool:
+        shutil.copytree(ROOT / "tests" / "fixtures" / "blocking_tool", code_root / "blocking_tool",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        # Both transports register tools from this isolated installation. The API
+        # child imports it through the same launcher and application as production.
+        with (code_root / "aiteam" / "mcp" / "tools" / "__init__.py").open("a", encoding="utf-8") as tools:
+            tools.write("\nfrom blocking_tool import with_blocking_tool\n"
+                        "\nregister_all = with_blocking_tool(register_all)\n")
     env = {
         "HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path / "tmp"),
         "AITEAM_DB_PATH": str(tmp_path / "data" / "aiteam.db"),
-        "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(code_root), "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1", "NO_PROXY": "*",
         "PATH": os.environ.get("PATH", os.defpath), "FASTMCP_CHECK_FOR_UPDATES": "off",
         **(extra_env or {}),
@@ -321,9 +318,9 @@ def _isolated_mcp(tmp_path: Path, start_path: str, extra_env: dict[str, str] | N
         assert process.ppid() == parent.pid
         assert process.create_time() >= parent_identity.created_at
         command = process.cmdline()
-        assert command[1:4] == ["-m", "uvicorn", "aiteam.api.app:create_app"]
+        assert command[1:3] == ["-m", "aiteam.runtime.serve"]
         assert command[command.index("--port") + 1] == str(port)
-        api_identity = ProcessIdentity.capture(pid, tmp_path)
+        api_identity = ProcessIdentity.capture(pid, code_root)
         child_env = process.environ()
         for key in ("HOME", "TMPDIR", "AITEAM_DB_PATH"):
             assert child_env.get(key) == env[key]
@@ -356,7 +353,7 @@ def _isolated_mcp(tmp_path: Path, start_path: str, extra_env: dict[str, str] | N
         cleanup.callback(lambda: _stop_owned(api_identity))
         cleanup.callback(lambda: _finish_parent(parent, parent_identity))
         cleanup.callback(capture_for_cleanup)
-        parent_identity = ProcessIdentity.capture(parent.pid, tmp_path)
+        parent_identity = ProcessIdentity.capture_gated(parent, tmp_path)
         assert os.getpgid(parent.pid) == parent.pid != os.getpgrp()
         assert parent_identity.live() is not None
         parent.stdin.write(b"START\n")
@@ -364,7 +361,7 @@ def _isolated_mcp(tmp_path: Path, start_path: str, extra_env: dict[str, str] | N
         seen_api_pid = None
 
         def api_gone() -> bool:
-            # The autostart removes the pid file when the API it spawned exits early.
+            # A compatibility PID file may outlive the serving process.
             return seen_api_pid is not None and (not pid_file.exists() or not _running(seen_api_pid))
 
         def boot_settled() -> bool:
@@ -407,6 +404,12 @@ def isolated_mcp(request, tmp_path):
         yield runtime
 
 
+def _accept_blocking_peer(listener: socket.socket) -> socket.socket:
+    connection, _ = listener.accept()
+    connection.settimeout(5)
+    return connection
+
+
 @pytest.mark.parametrize("start_path", ["autostart", "restart"])
 def test_api_does_not_inherit_the_launching_session_env(tmp_path, start_path):
     """The MCP host holds a session's inbox token and identity; the API it starts must not.
@@ -430,7 +433,7 @@ def test_api_does_not_inherit_the_launching_session_env(tmp_path, start_path):
 
 @pytest.mark.parametrize("exit_mode", ["group_sigterm", "eof"])
 def test_api_survives_mcp_exit_and_remains_stoppable(isolated_mcp, exit_mode):
-    from aiteam.mcp._autostart import _listener_pids
+    from aiteam.runtime.listeners import listener_pids
 
     parent, parent_identity, api_identity, port, pid_file = isolated_mcp
     _assert_stdin_is_devnull(api_identity)
@@ -452,7 +455,7 @@ def test_api_survives_mcp_exit_and_remains_stoppable(isolated_mcp, exit_mode):
     assert os.getpgid(api_identity.pid) == api_identity.pid
     assert os.getsid(api_identity.pid) == api_identity.pid
     assert api_identity.live() is not None
-    assert _listener_pids(port) == {api_identity.pid}
+    assert listener_pids(port) == {api_identity.pid}
     response = _request(port, "/api/system/shutdown", post=True)
     assert response["success"] and response["pid"] == api_identity.pid
     assert _wait_for(lambda: api_identity.live() is None)
@@ -460,29 +463,15 @@ def test_api_survives_mcp_exit_and_remains_stoppable(isolated_mcp, exit_mode):
 
 
 @pytest.mark.parametrize("exit_mode", ["eof_waiting", "eof_buffered", "cancel_then_eof"])
-def test_waiting_stdio_request_releases_on_cancel_or_eof(tmp_path, exit_mode):
-    with _isolated_mcp(tmp_path, "autostart") as runtime:
-        process, identity, api_identity, port, _ = runtime
-        _send_rpc(process, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-        debug_log = tmp_path / "home/.aiteam/debug.log"
-        inbox_path = "/api/channels/team%3Alifecycle/inbox"
-        inbox_before = _access_count(debug_log, "GET", inbox_path, 200)
-        _send_rpc(process, {
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "channel_wait", "arguments": {
-                "channel": "team:lifecycle", "reader": "receiver", "sender": "peer",
-                "project_id": "lifecycle-project", "since": "2026-01-01T00:00:00Z",
-                "timeout_seconds": 45,
-            }},
-        })
-        assert _wait_for(lambda: _access_count(debug_log, "GET", inbox_path, 200) == inbox_before + 1), (
-            debug_log.read_text()
-        )
+def test_waiting_stdio_request_releases_on_cancel_or_eof(blocking_mcp, exit_mode):
+    (process, identity, api_identity, port, _), listener = blocking_mcp
+    _send_rpc(process, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    _send_rpc(process, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "test_block_until_released", "arguments": {"port": listener.getsockname()[1]}},
+    })
+    with _accept_blocking_peer(listener) as blocked:
         assert identity.live() is not None
-        handshake = re.search(r'127\.0\.0\.1:(\d+) - "WebSocket /ws/events"', debug_log.read_text())
-        assert handshake is not None
-        peer_port = int(handshake.group(1))
-        assert _has_tcp_peer(api_identity, port, peer_port)
         if exit_mode == "cancel_then_eof":
             _send_rpc(process, {
                 "jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -491,7 +480,7 @@ def test_waiting_stdio_request_releases_on_cancel_or_eof(tmp_path, exit_mode):
             cancelled = _read_rpc(process)
             assert cancelled["id"] == 2 and "cancelled" in cancelled["error"]["message"]
             assert identity.live() is not None
-            assert _wait_for(lambda: not _has_tcp_peer(api_identity, port, peer_port), 3)
+            assert blocked.recv(1) == b""
             _send_rpc(process, {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "channel_unread", "arguments": {
@@ -506,7 +495,7 @@ def test_waiting_stdio_request_releases_on_cancel_or_eof(tmp_path, exit_mode):
         process.stdin.close()
         assert process.wait(timeout=5) == 0
         assert identity.live() is None
-        assert _wait_for(lambda: not _has_tcp_peer(api_identity, port, peer_port), 3)
+        assert blocked.recv(1) == b""
         assert api_identity.live() is not None and _request(port, "/api/health")["status"] == "ok"
         print(json.dumps({"case": exit_mode, "mcp_pid": process.pid, "returncode": process.returncode,
                           "exit_seconds": round(time.monotonic() - started, 3)}))
@@ -519,8 +508,9 @@ def test_mcp_exits_when_stdio_host_exits(tmp_path, host_exit):
         env = api_identity.live().environ()
         env["AITEAM_API_URL"] = f"http://127.0.0.1:{port}"
         host_program = """
-import json, subprocess, sys
+import json, os, subprocess, sys
 import psutil
+print(json.dumps({"ready_pid": os.getpid()}), flush=True)
 if sys.stdin.buffer.readline() != b"START\\n":
     raise SystemExit(0)
 child = subprocess.Popen(
@@ -546,7 +536,7 @@ for line in sys.stdin.buffer:
             cleanup.callback(host.stdout.close)
             cleanup.callback(lambda: _stop_owned(child_identity))
             cleanup.callback(lambda: _finish_parent(host, host_identity))
-            host_identity = ProcessIdentity.capture(host.pid, tmp_path)
+            host_identity = ProcessIdentity.capture_gated(host, tmp_path)
             host.stdin.write(b"START\n")
             host.stdin.flush()
             child_pid = _read_rpc(host)["child_pid"]
@@ -637,5 +627,6 @@ def test_parent_recheck_failure_still_waits_and_stops_verified_api(tmp_path, mon
 
 if __name__ == "__main__":
     # EOF before the parent validates this process must not leave an API behind.
+    print(json.dumps({"ready_pid": os.getpid()}), flush=True)
     if sys.stdin.buffer.readline() == b"START\n":
         _launch_mcp(int(sys.argv[1]), sys.argv[2])

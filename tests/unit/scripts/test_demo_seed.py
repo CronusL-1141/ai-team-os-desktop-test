@@ -33,7 +33,10 @@ async def test_seed_reads_back_as_the_pages_show_it(tmp_path: Path) -> None:
     """One seed (it takes seconds) serves both the read-back and the live refresh."""
     from aiteam.api.routes.task_wall import load_task_wall_digest
     from aiteam.clock import utc_now
+    from aiteam.services.codex_usage_recorder import CodexUsageRecorder
     from aiteam.storage.account_usage import AccountUsageRepository
+    from aiteam.storage.codex_usage_journal import CodexUsageJournalRepository
+    from aiteam.storage.connection import close_db
     from aiteam.storage.repository import StorageRepository
 
     db_path = tmp_path / "demo.db"
@@ -41,7 +44,9 @@ async def test_seed_reads_back_as_the_pages_show_it(tmp_path: Path) -> None:
     counts = await seed_module.seed(db_url, str(tmp_path / "aurora-web"))
     assert counts["notices"] == 8
 
+    await close_db()
     repo = StorageRepository(db_url)
+    await repo.init_db()  # The API startup migration must preserve new E10 notices.
     pid = (await repo.list_projects())[0].id
     digest, _ = await load_task_wall_digest(repo, pid)
     assert digest.open_total == 15
@@ -59,15 +64,23 @@ async def test_seed_reads_back_as_the_pages_show_it(tmp_path: Path) -> None:
     }
     assert by_id["decisions_pending"][0].params["n"] == 3
     assert {row.host for row in by_id["channel_mention"]} == {"cc", "codex"}
+    assert {row.status.value for row in by_id["channel_mention"]} == {"active"}
     assert by_id["codex_untrusted"][0].status.value == "snoozed"
 
     accounts = AccountUsageRepository(db_url)
     key = (await accounts.list_accounts())[0].account_key
-    estimates = await accounts.pricing_plan_estimates(key, now=utc_now())
+    recorder = CodexUsageRecorder(CodexUsageJournalRepository(db_url), max_scan_seconds=30,
+                                  codex_home=seed_module.demo_session_home(str(tmp_path / "aurora-web")))
+    estimates = await accounts.pricing_plan_estimates(key, now=utc_now(), recorder=recorder)
+    await recorder.stop()
     assert sorted(item.window_duration_ms for item in estimates) == [
         seed_module.PLAN_5H_MS, seed_module.PLAN_WEEK_MS,
     ]
-    assert all(item.status == "estimated" and item.estimated_total_usd for item in estimates)
+    for item, capacity in zip(sorted(estimates, key=lambda item: item.window_duration_ms),
+                              (seed_module.PLAN_CAPACITY_5H_USD, seed_module.PLAN_CAPACITY_WEEK_USD)):
+        assert item.status == "estimated" and item.unattributed_request_count == 0
+        # The window is worth what the seed drew its whole-point percentages from.
+        assert capacity <= item.estimated_total_usd < capacity * (item.used_percent + 1) / item.used_percent
 
     # The API resets busy agents when it starts; --refresh-live puts them back.
     with sqlite3.connect(db_path) as con:

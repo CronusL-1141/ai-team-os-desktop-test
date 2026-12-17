@@ -12,7 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from testlib import HOST_LOCATION_ENV  # standard library only: no aiteam import yet
+from testlib import (  # standard library only: no aiteam import yet
+    HOST_LOCATION_ENV,
+    inherited_settings,
+    runner_variables,
+)
 
 
 # Session-wide isolation from the real OS data directory. This must run before
@@ -57,6 +61,30 @@ _session_env_spec = importlib.util.spec_from_file_location(
 _session_env = importlib.util.module_from_spec(_session_env_spec)
 _session_env_spec.loader.exec_module(_session_env)
 _session_env.scrub_process_env()
+# The caller's XDG base directories (they win over the redirected HOME) and AITEAM_* settings go
+# the same way; the runner's own variables stay until each test runs (_hide_runner_variables).
+for _name in inherited_settings(os.environ):
+    del os.environ[_name]
+# Git's repository-local environment (git rev-parse --local-env-vars) can
+# redirect config, index and object writes even with cwd set to a test repo.
+for _name in (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+):
+    os.environ.pop(_name, None)
 # Modules this process loads from the source tree (by import or by path) leave no bytecode
 # beside them: the tree under test is only read. Child processes that run hooks from a
 # temporary install still compile there, as the hosts do.
@@ -148,6 +176,8 @@ def _guard_real_data_dir(event: str, args: tuple) -> None:
 
 sys.addaudithook(_guard_real_data_dir)
 
+import hard_timeout  # noqa: E402
+import id_length_guard  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
@@ -159,6 +189,14 @@ from aiteam.storage.repository import StorageRepository  # noqa: E402
 def isolation_refusals() -> list[str]:
     """The guard's record of refused accesses, for a test that provokes one on purpose and takes it back."""
     return _real_data_violations
+
+
+@pytest.fixture(autouse=True)
+def _hide_runner_variables(monkeypatch):
+    """The scheduler's variables for the runner (testlib.runner_variables) are gone while the test
+    runs, so neither the test nor a process it starts (a pytest of its own) acts on them."""
+    for name in runner_variables(os.environ):
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)
@@ -213,7 +251,13 @@ def pytest_terminal_summary(terminalreporter):
             terminalreporter.line(line)
 
 
+def pytest_addoption(parser, pluginmanager):
+    # Registered here rather than in pytest_configure, so its ini option exists for -o to set.
+    pluginmanager.register(hard_timeout, "hard-timeout")
+
+
 def pytest_configure(config):
+    config.pluginmanager.register(id_length_guard, "id-length-guard")
     # An external kill (runner or agent-tool timeout) sends SIGTERM, which by default
     # ends Python without unwinding. Raise instead so context managers and fixture
     # teardown still reap spawned processes.
@@ -264,6 +308,24 @@ def _isolate_user_notice(tmp_path_factory, monkeypatch):
     # Without an explicit AITEAM_API_URL the module would fall back to port 8000,
     # which on a developer machine is the real OS service. Refuse instead.
     monkeypatch.setattr(module, "api_url", lambda: os.environ.get("AITEAM_API_URL") or "http://127.0.0.1:9")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_price_table_download(monkeypatch):
+    """An account page read in a test may start the price catalog refresh; it never
+    reaches the network. Tests of the refresh stub or restore the child themselves."""
+    from contextlib import asynccontextmanager
+
+    from aiteam.one_shot_child import OneShotChildError
+    from aiteam.services import pricing_refresh
+
+    @asynccontextmanager
+    async def refuse():
+        raise OneShotChildError("tests do not download the price table", kind="start")
+        yield  # pragma: no cover - an async generator that never yields
+
+    monkeypatch.setattr(pricing_refresh, "_start_child", refuse)
     yield
 
 

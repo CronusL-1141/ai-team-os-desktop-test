@@ -44,6 +44,7 @@ import json
 import shlex
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -51,43 +52,35 @@ from typing import TYPE_CHECKING, Any
 from aiteam.paths import api_url_for
 from aiteam.sync.protocol import CENTER_API_PORT, DEFAULT_CENTER_URL, SESSION_BATCH_ROWS, schema_version
 from aiteam.sync.tables import SHARED_TABLES, SHARED_TABLES_SQL
-from aiteam.types import NodeRole, NodeStatus
+from aiteam.types import NodeRole
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
 
 
 def _db_path(given: str | None) -> Path:
-    if given:
-        return Path(given).expanduser()
-    from aiteam.storage.connection import default_db_path
+    from aiteam.database_path import default_db_path, resolve_database
 
-    return default_db_path()
+    return resolve_database(Path(given) if given else default_db_path())
+
+
+def _checked_db_path(given: str | None) -> Path:
+    from aiteam.storage.schema_generation import refuse_newer
+
+    db = _db_path(given)
+    refuse_newer(db)
+    return db
 
 
 def _connect(path: Path, *, readonly: bool = True) -> sqlite3.Connection:
-    uri = f"file:{path}?mode=ro" if readonly else f"file:{path}"
+    uri = _readonly_uri(path) if readonly else path.absolute().as_uri()
     con = sqlite3.connect(uri, uri=True, timeout=30)
     con.row_factory = sqlite3.Row
     return con
 
 
-def _node_status(db: Path) -> NodeStatus:
-    """How the node of ``db`` runs: node.json checked against this machine and the database's record."""
-    from sqlalchemy import create_engine
-    from sqlalchemy.exc import OperationalError
-
-    from aiteam.sync.node import load_node_status, node_file, registered_node
-
-    engine = create_engine(f"sqlite:///file:{db}?mode=ro&uri=true")
-    try:
-        with engine.connect() as conn:
-            registration = registered_node(conn)
-    except OperationalError:  # a database from before the record existed
-        registration = None
-    finally:
-        engine.dispose()
-    return load_node_status(node_file(db), registration)
+def _readonly_uri(path: Path) -> str:
+    return f"{path.absolute().as_uri()}?mode=ro"
 
 
 # -- enable, leave and repin -------------------------------------------------------
@@ -108,7 +101,7 @@ def enable(args: argparse.Namespace) -> int:
     is the origin of its rows. A file written on another machine is not this node's:
     a new identity is made for this machine instead.
     """
-    from aiteam.sync.node import new_node_identity, node_file, write_node_identity
+    from aiteam.sync.node import new_node_identity, node_file, stored_node_status, write_node_identity
 
     role = NodeRole(args.role)
     if role is NodeRole.STANDALONE:
@@ -119,7 +112,12 @@ def enable(args: argparse.Namespace) -> int:
         print(f"数据库 {db} 不存在：先在本机装好 OS 并启动过一次")
         return 2
     target = node_file(db)
-    existing = _node_status(db) if target.exists() else None
+    has_identity = target.exists()
+    if has_identity or role is NodeRole.CENTER:
+        from aiteam.storage.schema_generation import refuse_newer
+
+        refuse_newer(db)
+    existing = stored_node_status(db) if has_identity else None
     center_url = args.center_url or (DEFAULT_CENTER_URL if role is NodeRole.EDGE else "")
     plan: list[str] = []
     if existing is not None and existing.identity is not None and existing.channel:
@@ -158,10 +156,10 @@ def leave(args: argparse.Namespace) -> int:
     Forgets the database's record of its node and removes node.json. Rows keep the
     origins they were written with. Stop this machine's API first.
     """
-    from aiteam.sync.node import forget_registration, node_file
+    from aiteam.sync.node import forget_registration, node_file, stored_node_status
 
-    db = _db_path(args.db)
-    node = _node_status(db)
+    db = _checked_db_path(args.db)
+    node = stored_node_status(db)
     target = node_file(db)
     print(f"本机现为 {node.mode}（{node.role}，来源 {node.node_id or '-'}）。将清掉库里登记的节点"
           + (f"并删除 {target}" if target.exists() else "") + "，此后本机按单机运行、不同步。")
@@ -169,8 +167,9 @@ def leave(args: argparse.Namespace) -> int:
         print("（预演：加 --apply 执行；先停掉本机 API）")
         return 0
     from sqlalchemy import create_engine
+    from sqlalchemy.engine import URL
 
-    engine = create_engine(f"sqlite:///{db}")
+    engine = create_engine(URL.create("sqlite", database=str(db)))
     try:
         with engine.begin() as conn:
             forget_registration(conn)
@@ -189,7 +188,7 @@ def repin(args: argparse.Namespace) -> int:
     ``--rebuild`` also replaces the whole replica with the center's on the next attach
     (the queue is kept and replayed): for a center restored from an old backup.
     """
-    db = _db_path(args.db)
+    db = _checked_db_path(args.db)
     with _connect(db) as con:
         peer = con.execute("SELECT center_node_id, cursor FROM sync_peers WHERE peer = 'center'").fetchone()
     if peer is None:
@@ -211,10 +210,11 @@ def repin(args: argparse.Namespace) -> int:
 
 def status(args: argparse.Namespace) -> int:
     from aiteam.sync import ledger
+    from aiteam.sync.node import stored_node_status
     from aiteam.sync.worker import open_engine
 
-    db = _db_path(args.db)
-    node = _node_status(db)
+    db = _checked_db_path(args.db)
+    node = stored_node_status(db)
     report: dict[str, object] = {"role": node.role.value, "mode": node.mode.value, "node_id": node.node_id,
                                  "refusal": node.refusal}
     engine = open_engine(str(db))
@@ -245,17 +245,18 @@ def orphans(args: argparse.Namespace) -> int:
     import httpx
 
     from aiteam.sync.changelog import raise_floor, suppressed
+    from aiteam.sync.node import stored_node_status
     from aiteam.sync.replica import Replica
     from aiteam.sync.worker import open_engine
     from aiteam.types import SyncChange
 
-    db = _db_path(args.db)
+    db = _checked_db_path(args.db)
     with _connect(db) as con:
         found = _orphans(con)
     print(json.dumps(found, ensure_ascii=False, indent=2))
     if not found or not args.revert:
         return 1 if found else 0
-    node = _node_status(db)
+    node = stored_node_status(db)
     if node.role is not NodeRole.EDGE or node.identity is None or not node.channel:
         print("只有身份有效的边缘节点有孤儿写入可还原")
         return 2
@@ -289,7 +290,7 @@ def check_baseline(args: argparse.Namespace) -> int:
     """Two databases fit to start a sync from: same clock convention and schema."""
     problems = []
     facts = []
-    for path in (Path(args.db_a), Path(args.db_b)):
+    for path in (_checked_db_path(args.db_a), _checked_db_path(args.db_b)):
         with _connect(path) as con:
             version = con.execute("PRAGMA user_version").fetchone()[0]
             counts = {table: con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
@@ -369,7 +370,7 @@ def _differences(db_a: Path, db_b: Path, tables: frozenset[str],
     from sqlalchemy import create_engine
 
     def dump(path: Path) -> dict[str, dict[str, dict]]:
-        engine = create_engine(f"sqlite:///file:{path}?mode=ro&uri=true")
+        engine = create_engine(f"sqlite:///{_readonly_uri(path)}&uri=true")
         try:
             with engine.connect() as conn:
                 read = images(conn)
@@ -391,11 +392,12 @@ def _differences(db_a: Path, db_b: Path, tables: frozenset[str],
 
 
 def compare(args: argparse.Namespace) -> int:
+    db_a, db_b = _checked_db_path(args.db_a), _checked_db_path(args.db_b)
     if args.session:
-        differences = session_face_differences(Path(args.db_a), Path(args.db_b), args.session)
+        differences = session_face_differences(db_a, db_b, args.session)
         what = f"{args.session} 的会话面（第一个库是边缘的）"
     else:
-        differences = shared_face_differences(Path(args.db_a), Path(args.db_b))
+        differences = shared_face_differences(db_a, db_b)
         what = "共享面"
     for line in differences:
         print(line)
@@ -414,18 +416,20 @@ def resend_session(args: argparse.Namespace) -> int:
     """
     import httpx
     from sqlalchemy import create_engine
+    from sqlalchemy.engine import URL
 
     from aiteam.sync import upload
     from aiteam.sync.changelog import latest_seq
+    from aiteam.sync.node import stored_node_status
     from aiteam.sync.tables import SESSION_TABLES
     from aiteam.types import SyncChange, SyncHello
 
-    db = _db_path(args.db)
-    node = _node_status(db)
+    db = _checked_db_path(args.db)
+    node = stored_node_status(db)
     if node.role is not NodeRole.EDGE or node.identity is None or not node.channel:
         print("只有边缘节点需要重传会话面")
         return 2
-    engine = create_engine(f"sqlite:///{db}")
+    engine = create_engine(URL.create("sqlite", database=str(db)))
     try:
         with httpx.Client(base_url=node.identity.center_url, trust_env=False, timeout=60) as client, \
                 engine.connect() as conn:
@@ -500,6 +504,30 @@ def _center_keys(client: Any, node: str, table: str) -> Iterator[str]:
 
 # -- updating the center ---------------------------------------------------------
 
+# Versions before v1.19.0 run scheduled wakes and prune their history; the steps
+# below do not stop them first. Only nodes whose wake tables hold rows need this.
+WAKE_UPGRADE_NOTE = """\
+# 用过定时唤醒（排期或唤醒记录里有数据）的多机节点，升级到 v1.19.0 时按这个顺序做
+# （同 v1.19.0 CHANGELOG 的升级须知；命令里 API=<API>）：
+#   1. 在旧版中心上停用全部排期：
+#      curl -fsS $API/api/scheduler | python3 -c 'import json, sys
+#      for t in json.load(sys.stdin)["items"]: t["enabled"] and print(t["id"])' | while read -r id; do
+#        curl -fsS -X PUT "$API/api/scheduler/$id" -H 'content-type: application/json' -d '{"enabled": false}'; done
+#   2. 停 API，备份期间不让它被拉起：中心先记下保活是否启用
+#      （launchctl print gui/$(id -u)/com.aiteam-os.center-api 成功即启用），启用的 launchctl bootout 它；
+#      各节点关掉本机的 Claude Code 会话，再 curl -fsS -X POST $API/api/system/shutdown
+#   3. 确认 API 与同步子进程都已退出（lsof 无输出）：
+#      DB=$(python3 -c 'from aiteam.storage.connection import default_db_path; print(default_db_path())')
+#      lsof "$DB"
+#   4. 整库备份，不导出 .sql；主库连同仍存在的 -wal、-shm 一起复制，恢复前先比 PRAGMA user_version：
+#      for f in "$DB" "$DB-wal" "$DB-shm"; do [ -e "$f" ] && cp -p "$f" <备份目录>/; done
+#   5. 各节点主 checkout 里 git pull --ff-only && python3 install.py --update；中心只在原先启用过保活时
+#      launchctl bootstrap 恢复它，否则手动启动 API；各边缘与中心同版后再启动其 API，同步随之恢复。
+#      下面的步骤用于不停机的常规更新。
+# 回退到旧版：在每个要重连的边缘上确认 python3 -m aiteam.sync status 输出的 queue.pending 为 0，
+#   确认不了的边缘保持断开，再启动旧版中心。""".replace("<API>", api_url_for(CENTER_API_PORT))
+
+
 def center_update_steps(repo: str, port: int = CENTER_API_PORT) -> list[str]:
     """The shell steps that update the center in place.
 
@@ -523,6 +551,7 @@ def center_update_steps(repo: str, port: int = CENTER_API_PORT) -> list[str]:
 def update_center(args: argparse.Namespace) -> int:
     steps = center_update_steps(args.repo, args.port)
     commands = [["ssh", args.host, step] for step in steps]
+    print(WAKE_UPGRADE_NOTE)
     for command in commands:
         print(" ".join(shlex.quote(part) for part in command))
     if not args.apply:
@@ -595,4 +624,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.set_defaults(run=update_center)
 
     args = parser.parse_args(argv)
-    return int(args.run(args))
+    if args.run is update_center:
+        return update_center(args)
+
+    from aiteam.database_path import AmbiguousDatabasePathError
+    from aiteam.storage.schema_generation import SchemaTooNew
+
+    try:
+        return int(args.run(args))
+    except (SchemaTooNew, AmbiguousDatabasePathError) as exc:
+        print(exc, file=sys.stderr)
+        return 2

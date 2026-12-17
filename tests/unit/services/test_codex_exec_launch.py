@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import json
 import os
 import sqlite3
@@ -20,20 +20,19 @@ from aiteam.api.hook_translator import HookTranslator
 from aiteam.api.routes.external_exec import router
 from aiteam.services import codex_exec_launch as service
 from aiteam.services.codex_exec_launch_parser import classify_bash_launches, wrapper_launch_metadata
-from aiteam.services.codex_usage_journal import source_namespace
-from aiteam.services.codex_usage_projection import JournalPosition, project_journal
+from aiteam.services.codex_usage_charges import charge_responses, launch_tiers
+from aiteam.services.codex_usage_sources import source_namespace
+from aiteam.services.pricing import load_catalog
 from aiteam.storage.codex_exec_launch import CodexExecLaunchRepository
 from aiteam.storage.codex_usage_journal import CodexUsageJournalRepository
-from aiteam.storage.connection import get_session
 from aiteam.storage.engine_pool import engine_pool
 from aiteam.storage.external_exec import ExternalExecRepository
-from aiteam.storage.models import CodexExecLaunchModel, ExternalExecInvocationModel
 from aiteam.storage.repository import StorageRepository
 from aiteam.types import (
-    CodexExecLaunchObservation,
+    CodexUsageObservation,
     ExternalExecFinish,
-    ExternalExecInvocation,
     ExternalExecRegistration,
+    PricingCatalogPeriod,
 )
 
 from .._codex_journal import record_all
@@ -46,6 +45,7 @@ async def context(tmp_path, monkeypatch):
     home = tmp_path / ".codex"
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("CODEX_SQLITE_HOME", raising=False)
     monkeypatch.setattr(service.Path, "home", lambda: tmp_path)
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'os.sqlite'}"
     repo = StorageRepository(db_url=db_url)
@@ -54,14 +54,37 @@ async def context(tmp_path, monkeypatch):
     await engine_pool.get_engine(db_url).dispose()
 
 
-def native(home: Path, thread: str, at=START + timedelta(seconds=1), *, parent=None):
+@pytest.fixture(autouse=True)
+def _no_path_is_resolved_on_the_event_loop(monkeypatch):
+    """Naming the storage of a home resolves links on disk: every test here sees it done in a thread."""
+
+    def checked(home: Path) -> str:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return source_namespace(home)
+
+    monkeypatch.setattr(service, "source_namespace", checked)
+
+
+@pytest.fixture(params=[False, True], ids=["default-state", "configured-state"])
+def sqlite_home(context, request, tmp_path):
+    _, home, _ = context
+    if not request.param:
+        return home
+    state_dir = tmp_path / "separate state"
+    state_dir.mkdir()
+    (home / "config.toml").write_text('sqlite_home = "../separate state"\n', encoding="utf-8")
+    return state_dir
+
+
+def native(home: Path, thread: str, at=START + timedelta(seconds=1), *, parent=None, sqlite_home=None):
     (home / "sessions").mkdir(exist_ok=True)
     rollout = home / "sessions" / f"{thread}.jsonl"
     payload = {"id": thread, "source": "exec", "model_provider": "openai"}
     if parent:
         payload["forked_from_id"] = parent
     rollout.write_text(json.dumps({"type": "session_meta", "timestamp": at.isoformat(), "payload": payload}) + "\n")
-    with sqlite3.connect(home / "state_5.sqlite") as db:
+    with sqlite3.connect((sqlite_home or home) / "state_5.sqlite") as db:
         db.execute("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
         db.execute("INSERT INTO threads(id,rollout_path) VALUES (?,?)", (thread, str(rollout)))
 
@@ -154,7 +177,7 @@ def test_unsupported_shell_does_not_claim_binding(command, reason):
     assert classify_bash_launches(command)[0].binding_reason == reason
 
 
-async def test_pre_is_only_intent_post_native_identity_and_reopen(context):
+async def test_pre_is_only_intent_post_native_identity_and_reopen(context, sqlite_home):
     db_url, home, _ = context
     thread = str(uuid4())
     command = "codex exec --json -c service_tier=fast PRIVATE-PROMPT"
@@ -162,16 +185,14 @@ async def test_pre_is_only_intent_post_native_identity_and_reopen(context):
     store = CodexExecLaunchRepository(db_url)
     items, total = await store.list(project_id="project-one")
     assert total == 1 and items[0].state == "planned" and items[0].thread_id is None
-    native(home, thread)
+    native(home, thread, sqlite_home=sqlite_home)
     stdout = json.dumps({"type": "thread.started", "thread_id": thread}) + "\n"
     await service.observe_cc_bash_launch(
         db_url, event(command, "PostToolUse", stdout=stdout), at=START + timedelta(seconds=2), project_id="project-one"
     )
     reopened = CodexExecLaunchRepository(db_url)
     assert (await reopened.get(items[0].launch_id)).state == "bound"
-    evidence = await service.load_launch_tier_evidence(
-        db_url, codex_home=home, since=START, until=START + timedelta(seconds=3)
-    )
+    evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])
     assert len(evidence) == 1 and evidence[0].thread_id == thread
     assert evidence[0].binding_source == "cc_stdout_thread_started"
     with sqlite3.connect(Path(db_url.split("///", 1)[1])) as db:
@@ -195,9 +216,7 @@ async def test_real_background_shape_reads_only_fresh_closed_header(context, tmp
     assert (await CodexExecLaunchRepository(db_url).list())[0][0].state == "unbound"
     native(home, thread)
     output.write_text(header(thread))
-    evidence = await service.load_launch_tier_evidence(
-        db_url, codex_home=home, since=START, until=START + timedelta(seconds=10)
-    )
+    evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])
     assert len(evidence) == 1 and evidence[0].binding_source == "cc_output_header"
     assert evidence[0].finished_at is None  # Background Bash return is not native completion.
     stored = (await CodexExecLaunchRepository(db_url).list())[0][0]
@@ -243,26 +262,46 @@ async def test_background_header_producer_to_native_request_pricing(context, tmp
     with path.open("a") as stream:
         stream.write("".join(json.dumps(row) + "\n" for row in rows))
     output.write_text(header(thread))
-    end = START + timedelta(seconds=10)
-    evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, since=START, until=end)
+    evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])
     journal = CodexUsageJournalRepository(db_url)
     await journal.init_db()
     await record_all(journal, home)
 
-    async def launches(since, until):
-        return evidence
-
-    view = await project_journal(journal, home, binding=START, previous=JournalPosition(0, START), until=end,
-                                 launch_evidence=launches)
-    entries, counts = view.entries, view.counts
-    assert view.tokens == 110 and len(entries) == 1 and entries[0].request.service_tier == "fast"
-    assert entries[0].service_tier_source == "launch_requested" and entries[0].launch_id == evidence[0].launch_id
-    assert counts["pricing_service_tier_requested"] == counts["pricing_incomplete"] == 1
-    assert counts.get("pricing_service_tier_observed", 0) == 0
+    with sqlite3.connect(db_url.removeprefix("sqlite+aiosqlite:///")) as db:
+        facts = [CodexUsageObservation.model_validate_json(payload) for (payload,) in db.execute(
+            "SELECT payload FROM codex_usage_observations WHERE response_id = 'response-one'")]
+    assert len(facts) == 1 and facts[0].service_tier is None  # the log states no tier
+    tiers = launch_tiers(facts, evidence)
+    assert tiers == {"response-one": evidence[0].requested_service_tier}
+    periods = [PricingCatalogPeriod(in_use_from=START, catalog=load_catalog())]
+    (asked,) = charge_responses(facts, periods, tiers)
+    assert (asked.status, asked.tier_basis) == ("priced", "requested")
+    (standard,) = charge_responses(facts, periods, {})
+    assert (standard.status, standard.tier_basis) == ("provisional", "assumed")  # a launch may still name its tier
+    assert asked.amount_usd > standard.amount_usd
+    started = facts[0].session_started_at
+    for changes in (
+        # A later or unknown turn of the same run, or a continued session, was not asked for by this launch.
+        {"turn_id": "turn-two"}, {"turn_id": None}, {"session_child": True}, {"session_child": None},
+        {"parent_thread_id": "another"}, {"thread_id": "another"}, {"session_source": "cli"},
+        # What the log says of the tier stands, an explicit null included; not knowing whether it said so is no gap.
+        {"service_tier": "default", "service_tier_present": True}, {"service_tier_present": True},
+        {"service_tier_present": None},
+        # A session or a response from before the launch.
+        {"session_started_at": START - timedelta(seconds=1)}, {"session_started_at": None},
+        {"occurred_at": started - timedelta(seconds=1)},
+    ):
+        assert launch_tiers([facts[0].model_copy(update=changes)], evidence) == {}, changes
+    launch = evidence[0]
+    assert launch_tiers(facts, [launch.model_copy(update={"finished_at": START + timedelta(seconds=4)})]) == {}
+    assert launch_tiers(facts, [launch, launch.model_copy(update={"launch_id": "0" * 64})]) == {}  # two claim it
+    assert launch_tiers(facts, [launch.model_copy(update={"turn_ids": ["turn-nine"]})]) == {}
+    assert launch_tiers(facts, [launch.model_copy(update={"turn_ids": ["turn-one"]})]) == tiers
 
 
 async def test_offline_spool_is_read_without_creating_or_losing_requested_evidence(context):
     db_url, home, _ = context
+    thread = str(uuid4())
     path = home / "data/ai-team-os/external-exec.db"
     path.parent.mkdir(parents=True)
     spool_url = f"sqlite+aiosqlite:///{path}"
@@ -275,99 +314,16 @@ async def test_offline_spool_is_read_without_creating_or_losing_requested_eviden
         **wrapper_launch_metadata(["-c", "service_tier=fast", "p"]),
     )
     await spool.register(value)
-    await spool.bind_thread(value.invocation_id, str(uuid4()))
+    await spool.bind_thread(value.invocation_id, thread)
     await spool.finish(
         value.invocation_id,
         ExternalExecFinish(status="completed", exit_code=0, finished_at=START + timedelta(seconds=5)),
     )
     await engine_pool.get_engine(spool_url).dispose()
-    evidence = await service.load_launch_tier_evidence(
-        db_url, codex_home=home, since=START, until=START + timedelta(seconds=4)
-    )
+    evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])
     assert len(evidence) == 1 and evidence[0].launch_id == value.invocation_id
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM external_exec_invocations").fetchone()[0] == 1
-
-
-async def test_many_old_background_bindings_do_not_hide_current_native_thread(context):
-    db_url, home, _ = context
-    old_start = START - timedelta(hours=1)
-    values = []
-    for index in range(1001):
-        values.append(
-            CodexExecLaunchObservation(
-                launch_id=hashlib.sha256(f"old-{index}".encode()).hexdigest(),
-                caller_session_id="cc-session",
-                tool_use_id=f"old-{index}",
-                exec_mode="new",
-                requested_service_tier="fast",
-                state="bound",
-                binding_reason="bound",
-                pre_seen=True,
-                background=True,
-                source_namespace=source_namespace(home),
-                thread_id=str(uuid4()),
-                started_at=old_start,
-            )
-        )
-    with sqlite3.connect(home / "state_5.sqlite") as db:
-        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,updated_at INTEGER)")
-        db.execute("CREATE INDEX idx_threads_updated_at ON threads(updated_at,id)")
-        db.executemany(
-            "INSERT INTO threads VALUES (?,NULL,?)", [(value.thread_id, int(old_start.timestamp())) for value in values]
-        )
-    current_thread = str(uuid4())
-    native(home, current_thread)
-    with sqlite3.connect(home / "state_5.sqlite") as db:
-        db.execute("UPDATE threads SET updated_at=? WHERE id=?", (int(START.timestamp()), current_thread))
-    current = CodexExecLaunchObservation(
-        launch_id=hashlib.sha256(b"current").hexdigest(),
-        caller_session_id="cc-session",
-        tool_use_id="current",
-        exec_mode="new",
-        requested_service_tier="fast",
-        state="bound",
-        binding_reason="bound",
-        pre_seen=True,
-        background=True,
-        source_namespace=source_namespace(home),
-        thread_id=current_thread,
-        started_at=START,
-    )
-    values.append(current)
-    async with get_session(db_url) as session:
-        session.add_all(
-            [
-                CodexExecLaunchModel(
-                    launch_id=value.launch_id,
-                    started_at=value.started_at,
-                    thread_id=value.thread_id,
-                    state=value.state,
-                    payload=value.model_dump(mode="json"),
-                )
-                for value in values
-            ]
-        )
-    evidence = await service.load_launch_tier_evidence(
-        db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-    )
-    assert len(evidence) == 1 and evidence[0].thread_id == current_thread
-    # Native active filtering must retain all competing modes/tier-unknown records.
-    competitor = current.model_copy(
-        update={
-            "launch_id": hashlib.sha256(b"unknown").hexdigest(),
-            "tool_use_id": "unknown",
-            "exec_mode": "unknown",
-            "requested_service_tier": None,
-        }
-    )
-    await CodexExecLaunchRepository(db_url).record(competitor, "reconcile")
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
 
 
 @pytest.mark.parametrize("kind", ["stale", "symlink", "fifo", "fake-header", "fork"])
@@ -393,12 +349,7 @@ async def test_unsafe_or_stale_output_never_binds(context, tmp_path, kind):
         output.write_text("user content\n" + header(thread))
     else:
         output.write_text(header(thread))
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
 
 
 async def test_output_alias_and_unknown_tier_participate_in_conflicts(context, tmp_path):
@@ -415,12 +366,7 @@ async def test_output_alias_and_unknown_tier_participate_in_conflicts(context, t
     thread = str(uuid4())
     native(home, thread, START + timedelta(seconds=2))
     output.write_text(header(thread))
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
     items, _ = await CodexExecLaunchRepository(db_url).list()
     assert all(item.binding_reason == "output_path_conflict" for item in items)
 
@@ -437,12 +383,7 @@ async def test_unknown_mode_hardlink_conflict_cannot_reprice_other_launch(contex
     thread = str(uuid4())
     native(home, thread)
     first.write_text(header(thread))
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
 
 
 async def test_failure_with_native_thread_is_evidence_but_no_thread_is_failed(context):
@@ -495,9 +436,7 @@ async def test_failure_binding_requires_pre_across_database_reopen_and_replay(co
             response = await client.get("/api/external-execs/launch-observations")
         assert response.status_code == 200
         assert response.json()["data"]["items"] == [stored.model_dump(mode="json")]
-        evidence = await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=3)
-        )
+        evidence = await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])
         assert [item.thread_id for item in evidence] == ([thread] if pre_seen else [])
 
 
@@ -534,20 +473,9 @@ async def test_wrapper_namespace_unknown_competitor_and_spool_missing(context):
     await store.finish(
         value.invocation_id, ExternalExecFinish(status="failed", exit_code=1, finished_at=START + timedelta(seconds=5))
     )
-    assert (
-        len(
-            await service.load_launch_tier_evidence(
-                db_url, codex_home=home, since=START + timedelta(seconds=2), until=START + timedelta(seconds=4)
-            )
-        )
-        == 1
-    )
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home / "other", since=START, until=START + timedelta(seconds=4)
-        )
-        == []
-    )
+    assert len(await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[str(uuid4()), thread])) == 1
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[str(uuid4())]) == []
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home / "other", threads=[thread]) == []
     competitor = value.model_copy(
         update={
             "invocation_id": str(uuid4()),
@@ -558,12 +486,7 @@ async def test_wrapper_namespace_unknown_competitor_and_spool_missing(context):
     )
     await store.register(competitor)
     await store.bind_thread(competitor.invocation_id, thread)
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=4)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
 
 
 async def test_default_repository_route_scope_and_translator_entry(context, monkeypatch):
@@ -588,33 +511,6 @@ async def test_default_repository_route_scope_and_translator_entry(context, monk
     monkeypatch.setattr(service, "observe_cc_bash_launch", capture)
     await translator._on_pre_tool_use(event(command, tool="entry"))
     assert called and called[0][0][1]["tool_input"]["command"] == command
-
-
-def test_native_recent_index_missing_or_wrong_does_not_claim_filter(tmp_path):
-    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
-        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY,updated_at INTEGER)")
-        db.execute("INSERT INTO threads VALUES (?,?)", (str(uuid4()), int(START.timestamp())))
-    assert service._recent_thread_ids(tmp_path, START) is None
-    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
-        db.execute("CREATE INDEX idx_threads_updated_at ON threads(id)")
-    assert service._recent_thread_ids(tmp_path, START) is None
-
-
-def test_native_recent_index_keeps_second_boundary_and_over_budget_unknown(tmp_path):
-    thread = str(uuid4())
-    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
-        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY,updated_at INTEGER)")
-        db.execute("CREATE INDEX idx_threads_updated_at ON threads(updated_at,id)")
-    assert service._recent_thread_ids(tmp_path, START) == []
-    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
-        db.execute("INSERT INTO threads VALUES (?,?)", (thread, int(START.timestamp())))
-    assert service._recent_thread_ids(tmp_path, START + timedelta(milliseconds=999)) == [thread]
-    with sqlite3.connect(tmp_path / "state_5.sqlite") as db:
-        db.executemany(
-            "INSERT INTO threads VALUES (?,?)",
-            [(str(uuid4()), int(START.timestamp())) for _ in range(service._MAX_RECORDS)],
-        )
-    assert service._recent_thread_ids(tmp_path, START) is None
 
 
 @pytest.mark.parametrize(
@@ -644,50 +540,24 @@ def test_output_header_skips_only_closed_native_preamble(context, tmp_path, pref
     assert reason == ("bound" if allowed else "invalid_output_header")
 
 
-async def test_spool_over_budget_does_not_hide_competitors_behind_main_fast(context):
+async def test_a_competitor_only_the_spool_knows_leaves_the_thread_without_a_tier(context):
     db_url, home, _ = context
-    main = ExternalExecRepository(db_url)
-    thread = str(uuid4())
-    value = ExternalExecRegistration(
-        invocation_id=str(uuid4()),
-        source_namespace=source_namespace(home),
-        started_at=START,
-        **wrapper_launch_metadata(["-c", "service_tier=fast", "p"]),
-    )
-    await main.register(value)
-    await main.bind_thread(value.invocation_id, thread)
     spool_path = home / "data/ai-team-os/external-exec.db"
     spool_path.parent.mkdir(parents=True)
     spool_url = f"sqlite+aiosqlite:///{spool_path}"
-    await ExternalExecRepository(spool_url).init_db()
-    async with get_session(spool_url) as session:
-        for _ in range(service._MAX_RECORDS + 1):
-            competitor = ExternalExecInvocation(
-                invocation_id=str(uuid4()),
-                source_namespace=source_namespace(home),
-                started_at=START,
-                thread_id=thread,
-                exec_mode="resume",
-                requested_metadata_source="wrapper_argv",
-            )
-            session.add(
-                ExternalExecInvocationModel(
-                    invocation_id=competitor.invocation_id,
-                    thread_id=thread,
-                    started_at=START,
-                    revision=1,
-                    uploaded_revision=0,
-                    payload=competitor.model_dump(mode="json"),
-                )
-            )
+    thread = str(uuid4())
+    for url, arguments in ((db_url, ["-c", "service_tier=fast", "p"]), (spool_url, ["resume", thread, "p"])):
+        store = ExternalExecRepository(url)
+        await store.init_db()
+        launch = ExternalExecRegistration(
+            invocation_id=str(uuid4()), source_namespace=source_namespace(home), started_at=START,
+            **wrapper_launch_metadata(arguments))
+        await store.register(launch)
+        await store.bind_thread(launch.invocation_id, thread)
     await engine_pool.get_engine(spool_url).dispose()
-    assert service._spool_rows(home, START, START + timedelta(seconds=5)) is None
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
+    spool_path.unlink()
+    assert len(await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread])) == 1
 
 
 async def test_replayed_post_cannot_bind_a_row_whose_pre_was_never_seen(context):
@@ -703,12 +573,7 @@ async def test_replayed_post_cannot_bind_a_row_whose_pre_was_never_seen(context)
     items, total = await CodexExecLaunchRepository(db_url).list()
     assert total == 1 and not items[0].pre_seen
     assert items[0].state == "unbound" and items[0].binding_reason == "missing_pre_event"
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
 
 
 async def test_hardlinked_output_log_never_binds_without_a_competing_launch(context, tmp_path):
@@ -720,12 +585,7 @@ async def test_hardlinked_output_log_never_binds_without_a_competing_launch(cont
     native(home, thread)
     output.write_text(header(thread))
     (tmp_path / "unrelated.log").hardlink_to(output)
-    assert (
-        await service.load_launch_tier_evidence(
-            db_url, codex_home=home, since=START, until=START + timedelta(seconds=5)
-        )
-        == []
-    )
+    assert await service.load_launch_tier_evidence(db_url, codex_home=home, threads=[thread]) == []
     stored = (await CodexExecLaunchRepository(db_url).list())[0][0]
     assert stored.binding_reason == "unsafe_output_file" and stored.thread_id is None
 
@@ -778,9 +638,7 @@ async def test_symlinked_codex_home_binds_under_the_resolved_namespace(context, 
     stored = (await CodexExecLaunchRepository(db_url).list())[0][0]
     assert stored.state == "bound" and stored.source_namespace == source_namespace(real.resolve())
     # Local plan capture reads with the resolved root.
-    evidence = await service.load_launch_tier_evidence(
-        db_url, codex_home=real.resolve(), since=START, until=START + timedelta(seconds=3)
-    )
+    evidence = await service.load_launch_tier_evidence(db_url, codex_home=real.resolve(), threads=[thread])
     assert [item.thread_id for item in evidence] == [thread]
 
 

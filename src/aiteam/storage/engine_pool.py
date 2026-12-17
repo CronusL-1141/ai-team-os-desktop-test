@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from functools import partial
 from typing import Any
 
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -17,9 +20,23 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from aiteam.storage import sqlite_connection
 from aiteam.surrogates import json_dumps
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_sqlite_connection(dbapi_conn: Any, _connection_record: Any, *, readonly: bool = False) -> None:
+    """Set the pragmas every new SQLite connection runs with."""
+    cursor = dbapi_conn.cursor()
+    # A merged database can use a rollback journal. Asking to change that is
+    # itself a write, even when the caller just wants to list or export usage.
+    if not readonly:
+        cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA cache_size=20000")
+    cursor.close()
 
 
 class EnginePool:
@@ -68,19 +85,10 @@ class EnginePool:
             kwargs["pool_recycle"] = 3600
 
         engine = create_async_engine(db_url, **kwargs)
-
-        # Attach SQLite pragmas (WAL + busy_timeout) on every new connection
         if "sqlite" in db_url:
-            from sqlalchemy import event
-
-            @event.listens_for(engine.sync_engine, "connect")
-            def _set_sqlite_pragma(dbapi_conn, connection_record):  # type: ignore
-                cursor = dbapi_conn.cursor()
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA busy_timeout=30000")
-                cursor.execute("PRAGMA synchronous=NORMAL")
-                cursor.execute("PRAGMA cache_size=20000")
-                cursor.close()
+            readonly = make_url(db_url).query.get("mode") == "ro"
+            event.listens_for(engine.sync_engine, "connect")(partial(_prepare_sqlite_connection, readonly=readonly))
+            sqlite_connection.adopt(engine.dialect)
 
         self._engines[db_url] = engine
         return engine

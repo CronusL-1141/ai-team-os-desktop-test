@@ -17,15 +17,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aiteam.api import background_jobs, cc_config_scope, hook_receipts
 from aiteam.api import request_ledger as request_ledger_module
+from aiteam.api.contract import declared_answer
 from aiteam.api.deps import asset_backup_if_started, get_hook_translator, get_repository
-from aiteam.api.hook_translator import GUARDRAIL_FLAGS_FIELD, HOOK_REPLAY_FIELD, HookTranslator
+from aiteam.api.hook_translator import CODEX_UNREAD_CAPABLE, GUARDRAIL_FLAGS_FIELD, HOOK_REPLAY_FIELD, HookTranslator
 from aiteam.api.middleware import note_hook_ingest
 from aiteam.clock import utc_now
 from aiteam.paths import DEFAULT_DATA_DIR
 from aiteam.storage.repository import StorageRepository
 from aiteam.sync.surface import route_surface
 from aiteam.text_safety import clean_text
-from aiteam.types import RouteSurface, SurrogateTolerantBody
+from aiteam.types import HookEventAnswer, RouteSurface, SurrogateTolerantBody
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,7 @@ class HookEventPayload(SurrogateTolerantBody):
     tool_name: str = Field(default="", max_length=100)
     tool_input: dict = Field(default_factory=dict)
     tool_output: dict = Field(default_factory=dict)
-    cwd: str = Field(default="", max_length=500)
+    cwd: str = Field(default="", max_length=4096)
     cc_team_name: str = Field(default="", max_length=200)
 
     model_config = ConfigDict(extra="allow")
@@ -259,7 +260,7 @@ def _note_for_backup(note) -> None:
 # ---------------------------------------------------------------------------
 
 
-@router.post("/event")
+@router.post("/event", **declared_answer(HookEventAnswer))
 async def receive_hook_event(
     payload: HookEventPayload,
     request: Request,
@@ -285,7 +286,9 @@ async def receive_hook_event(
     ``hook_translator.HOOK_REPLAY_FIELD``；计数经 ``middleware.note_hook_ingest`` 进进程计数
     与请求账本（重启不丢，``GET /api/hooks/ingest-stats`` 可读）。
     """
-    data = payload.model_dump()
+    # A tool_input the host left out stays out: "no arguments seen" is not "called
+    # with none" (a channel_identity completion then settles from its start's).
+    data = payload.model_dump(exclude=None if "tool_input" in payload.model_fields_set else {"tool_input"})
     dump_path = os.environ.get(HOOK_RAW_DUMP_ENV, "")
     if dump_path:
         # What is recorded is the validated payload, after SurrogateTolerantBody has
@@ -293,13 +296,19 @@ async def receive_hook_event(
         # from the bytes the hook sent. Every other payload is recorded as sent.
         _dump_raw_hook_payload(dump_path, data)
     data.pop(GUARDRAIL_FLAGS_FIELD, None)
+    # Only a sender that can display the live reply may consume a reminder.
+    data.pop(CODEX_UNREAD_CAPABLE, None)
+    if request.headers.get("X-Aiteam-Codex-Unread") == "1":
+        data[CODEX_UNREAD_CAPABLE] = True
     flags = getattr(request.state, "guardrail_flags", None)
     if flags:
         data[GUARDRAIL_FLAGS_FIELD] = list(flags)
     replayed = isinstance(data.get(HOOK_REPLAY_FIELD), dict)
     # The event's files (transcripts, session registry) are in its session's config
     # folder: where its transcript is, else what the session reported (cc_config_scope).
-    folder = cc_config_scope.session_folder(
+    # Bound only: the translator keeps it for the session when a live event has passed
+    # the dedupe (a redelivered one may be from before the session moved).
+    folder = await cc_config_scope.folder_for(
         data.get("session_id"), cc_config_scope.folder_of_transcript(data.get("transcript_path")),
     )
     with cc_config_scope.bound(folder):

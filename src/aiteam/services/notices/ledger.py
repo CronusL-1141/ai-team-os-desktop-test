@@ -20,16 +20,18 @@ user line is held back.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 from aiteam.clock import parse_utc, utc_now
-from aiteam.services.notices import delivery, transcript
+from aiteam.services.codex_home import resolve_installation
+from aiteam.services.notices import delivery, install_scope, transcript
 from aiteam.services.notices.catalog import (
     CATALOG,
     SEVERITY_RANK,
@@ -40,10 +42,18 @@ from aiteam.services.notices.detectors import (
     DetectContext,
     DetectorRun,
     Scope,
+    host_versions,
     run_detectors,
     selected,
+    session_launch_intro,
 )
-from aiteam.services.notices.detectors.channels import ChannelMentionDetector
+from aiteam.services.notices.detectors.channels import (
+    ChannelMentionDetector,
+    MentionInbox,
+    legacy_mention_reader,
+    offered,
+    prompt_mention_inbox,
+)
 from aiteam.services.notices.waiting import OPEN_STATUSES
 from aiteam.types import (
     EventType,
@@ -224,8 +234,13 @@ async def apply_runs(
             await repo.clear_notices(sorted(set(stale)), now)
 
 
-async def expire_ttl(repo, now: datetime) -> None:
-    """Clear active notices whose entry has ``clear=ttl:<seconds>`` and aged out."""
+async def expire_ttl(repo, now: datetime, *, retire_comparisons: bool = True) -> None:
+    """Clear aged-out notices and retire open E15 package-version comparisons."""
+    if retire_comparisons:
+        host_notices, _ = await repo.list_notices(statuses=OPEN_STATUSES, catalog_ids=[host_versions.CATALOG_ID])
+        retired = [row.key for row in host_notices if host_versions.is_legacy_key(row.key)]
+        if retired:
+            await repo.clear_notices(retired, now)
     for entry in CATALOG.values():
         ttl = entry.ttl_seconds
         if ttl is None:
@@ -363,6 +378,18 @@ def _context_key(repo, req: PendingRequest) -> _ContextKey:
     return (_db_key(repo), req.host, req.session_id or "", req.context_gen or "")
 
 
+def _for_installation(notice: Notice, ctx: DetectContext) -> bool:
+    from aiteam.services.notices.detectors.registration import scope_folder
+
+    entry = CATALOG.get(notice.catalog_id)
+    if entry is None or not entry.installation_scope:
+        return True
+    folder = scope_folder(notice.project_id)
+    prefix = (install_scope.project_prefix(notice.catalog_id, ctx.host, folder) if folder
+              else install_scope.key_prefix(notice.catalog_id, ctx.host, ctx.codex))
+    return bool(prefix and notice.key.startswith(prefix))
+
+
 async def _rows_by_key(repo, host: str, session_id: str, shared_keys: list[str]) -> dict[str, list[NoticeDelivery]]:
     """This session's rows, plus every session's rows of the keys whose unit spans sessions."""
     rows = {row.id: row for row in await repo.list_notice_deliveries(host=host, session_id=session_id)}
@@ -491,7 +518,8 @@ async def pending(repo, req: PendingRequest, *, now: datetime | None = None, reg
         _add_receipt(receipts, delivery_id, exit_event)
     await repo.mark_notice_deliveries_emitted(_by_giving(receipts), now)
     await repo.mark_notice_deliveries_lost(claimed_before=now - LOST_AFTER, now=now)
-    await expire_ttl(repo, now)
+    codex = await install_scope.reported_installation(req)
+    await expire_ttl(repo, now, retire_comparisons=req.host != "codex" or codex is not None)
     await registration_sweep(repo, now)
 
     memory_key = _context_key(repo, req)
@@ -499,15 +527,28 @@ async def pending(repo, req: PendingRequest, *, now: datetime | None = None, reg
         note_prompt(repo, project_id, now)
         _memory.prompts[memory_key] = _memory.prompts.get(memory_key, 0) + 1
 
-    if timing is not None:
-        ctx = DetectContext(
-            host=req.host, event=event, source=req.source, session_id=session_id, cwd=req.cwd,
-            project_id=project_id, facts={"real_dir": real}, now=now, repo=repo, reader=req.reader,
+    mention_inbox = None
+    checked: dict[str, set[str]] = {}
+    if timing == "prompt":
+        mention_inbox = await prompt_mention_inbox(
+            repo, host=req.host, session_id=session_id, project_id=project_id, hook_reader=req.reader,
         )
+    ctx = DetectContext(
+        host=req.host, event=event, source=req.source, session_id=session_id, cwd=req.cwd,
+        project_id=project_id, facts={"real_dir": real}, now=now, repo=repo, mention_inbox=mention_inbox,
+        codex=codex,
+    )
+    if timing is not None:
         runs = await run_detectors(
             ctx, selected(ctx, timing, fresh=False, registry=registry), budget_s=DEADLINE_S.get(event),
         )
         await apply_runs(repo, runs, now, host=req.host)
+        checked = _verified_installations(runs)
+        if mention_inbox is not None and mention_inbox.session_id and any(
+            isinstance(run.detector, ChannelMentionDetector) and run.findings is None for run in runs
+        ):
+            # A stale session row may refer to mail that another session has since taken over.
+            mention_inbox = None
 
     response = PendingResponse(language=language, project_id=project_id)
     if timing is None or not session_id:
@@ -518,7 +559,17 @@ async def pending(repo, req: PendingRequest, *, now: datetime | None = None, reg
         scopes.add(dir_scope(real))
     ask = delivery.Ask(req.host, session_id, req.context_gen or "", event, req.source, frozenset(scopes))
     active, _ = await repo.list_notices(statuses=OPEN_STATUSES)
+    # An introduction carried over from startup can outlive the setting that enabled it.
+    active = [
+        row for row in active
+        if offered(row, mention_inbox, project_id)
+        and _for_installation(row, ctx)
+        and (row.catalog_id not in checked or row.key in checked[row.catalog_id])
+        and (row.catalog_id != session_launch_intro.CATALOG_ID or session_launch_intro.available())
+    ]
     picks, own_rows = await _judge(repo, req, ask, active, _memory.carry.get(memory_key, set()), now)
+    if timing == "prompt":
+        picks = await _recheck_deferred_installations(ctx, picks, registry)
     chosen = await _give_within_budget(repo, req, ask, picks, own_rows, now, language)
 
     chosen_keys = {pick.notice.key for pick, _ in chosen}
@@ -529,16 +580,48 @@ async def pending(repo, req: PendingRequest, *, now: datetime | None = None, reg
     response.delivery_ids = [delivery_id for _, delivery_id in chosen]
     told, held_now = _told_while_held(req, language, held, memory_key)
     model_notes += list(held_now.values())
-    if event == "UserPromptSubmit" and req.reader and project_id:
+    if event == "UserPromptSubmit" and mention_inbox is not None:
         reminder = _channel_reminder(
-            req, project_id, active, own_rows, chosen_keys | set(held_now), told, language, memory_key,
+            mention_inbox, project_id, active, own_rows, chosen_keys | set(held_now), told, language, memory_key,
         )
         if reminder:
             model_notes.append(reminder)
+    if event == "UserPromptSubmit":
+        # Outside the catalog and the line budget: the session's channel names and outcomes.
+        from aiteam.services.notices.identity_note import identity_note
+
+        note = await identity_note(repo, session_id=session_id, context_gen=req.context_gen or "",
+                                   entrypoint=req.facts.entrypoint, language=language)
+        if note:
+            model_notes.append(note)
 
     response.user_text = "\n".join(user_lines)
     response.model_text = "\n\n".join(model_notes)
     return response
+
+
+def _verified_installations(runs: Iterable[DetectorRun]) -> dict[str, set[str]]:
+    """An unknown installation keeps its history but cannot trigger a repair instruction."""
+    checked: dict[str, set[str]] = {}
+    for run in runs:
+        for item in run.detector.catalog_ids:
+            if (entry := CATALOG.get(item)) and entry.installation_scope:
+                checked[item] = {f.key for f in run.findings or () if f.catalog_id == item}
+    return checked
+
+
+async def _recheck_deferred_installations(ctx: DetectContext, picks: list[_Pick], registry) -> list[_Pick]:
+    """Recheck a held repair instruction only when it is due again, after any user repair."""
+    due = {pick.notice.catalog_id for pick in picks if pick.entry.installation_scope}
+    if not due:
+        return picks
+    detectors = [detector for detector in selected(ctx, "session_start", fresh=False, registry=registry)
+                 if due.intersection(detector.catalog_ids)]
+    runs = await run_detectors(ctx, detectors, budget_s=DEADLINE_S["UserPromptSubmit"])
+    await apply_runs(ctx.repo, runs, ctx.now, host=ctx.host)
+    checked = _verified_installations(runs)
+    return [pick for pick in picks
+            if pick.notice.catalog_id not in checked or pick.notice.key in checked[pick.notice.catalog_id]]
 
 
 async def _judge(
@@ -617,7 +700,8 @@ def _rendered(req: PendingRequest, language: str, chosen: list[tuple[_Pick, str]
             pending_count=remaining if req.host == "codex" else 0,
         )
         user_lines.append(rendered.line)
-        model_notes.append(rendered.model)
+        if rendered.model:
+            model_notes.append(rendered.model)
     if user_lines and remaining and req.host != "codex":
         summary = render_entry(
             CATALOG["more_pending"], language=language, host=req.host, params={"n": remaining},
@@ -651,27 +735,28 @@ def _told_while_held(
 
 
 def _channel_reminder(
-    req: PendingRequest, project_id: str, active: list[Notice], deliveries: list[NoticeDelivery],
+    inbox: MentionInbox, project_id: str, active: list[Notice], deliveries: list[NoticeDelivery],
     sent_keys: set[str], told: set[str], language: str, memory_key: _ContextKey,
 ) -> str:
-    """Every third prompt, one short model-only line while mentions stay uncleared.
+    """Every third prompt, one short model-only line for an inbox that stays unread.
 
-    Only after the model got the full note for a mention in this session (with
-    its user line) or this context (held back by the budget); ``sent_keys`` went
-    out in this very output, so no reminder is added to them.
+    Only after the model got the full note for this inbox in this
+    session (with its user line) or this context (held back by the budget);
+    ``sent_keys`` went out in this very output and need no reminder.
     """
-    prefix = f"channel_mention:{req.reader}:{project_id}:"
-    open_keys = {row.key for row in active if row.key.startswith(prefix)}
-    if not open_keys or open_keys & sent_keys:
+    if _memory.prompts.get(memory_key, 0) % CHANNEL_REMINDER_EVERY:
         return ""
-    delivered = any(row.key.startswith(prefix) for row in deliveries) or any(
-        key.startswith(prefix) for key in told)
-    if not delivered or _memory.prompts.get(memory_key, 0) % CHANNEL_REMINDER_EVERY:
-        return ""
-    notice = next(row for row in active if row.key in open_keys)
     from aiteam.services.notices.render import clean_text
 
-    return CHANNEL_REMINDER[language].format(n=clean_text(notice.params.get("n", "?")), reader=clean_text(req.reader))
+    prefix = inbox.prefix(project_id)
+    notice = next((row for row in active if row.key.startswith(prefix)), None)
+    if notice is None or notice.key in sent_keys:
+        return ""
+    if any(row.key.startswith(prefix) for row in deliveries) or any(key.startswith(prefix) for key in told):
+        return CHANNEL_REMINDER[language].format(
+            n=clean_text(notice.params.get("n", "?")), reader=clean_text(inbox.reader),
+        )
+    return ""
 
 
 async def register(repo, *, key: str, catalog_id: str, variant: str = "", params: Mapping[str, Any] | None = None,
@@ -688,40 +773,72 @@ async def register(repo, *, key: str, catalog_id: str, variant: str = "", params
 _MENTIONS = ChannelMentionDetector()
 
 
-async def recheck_mentions(repo, reader: str, project_id: str, *, now: datetime | None = None) -> None:
-    """A read cursor moved: rerun the mention detector for this reader and project now.
+async def recheck_mentions(
+    repo, reader: str, project_id: str, *, inbox_names: Collection[str] | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Refresh open notices for inboxes affected by an ACK, including shared and task mail."""
+    names = set(inbox_names if inbox_names is not None else (reader,)) - {""}
+    if project_id and names:
+        await _refresh_open_mentions(repo, project_id, now or utc_now(), acked_names=names)
 
-    Otherwise a mention that was read stays open until the next prompt of its
-    host in that project. The detector decides exactly as at a prompt: nothing
-    left unread clears the notice, a partial read keeps it with the remaining
-    count. Only open notices are rechecked, each under its own host (a reader
-    belongs to one host); with none open there is nothing to answer, and the
-    next prompt finds new mentions.
-    """
-    now = now or utc_now()
-    base = DetectContext(
-        host="", event="", source="", session_id="", cwd="", project_id=project_id,
-        facts={}, now=now, repo=repo, reader=reader,
+
+async def release_mentions(repo, project_id: str, *, sessions: Iterable[str]) -> None:
+    """Identity changes can remove mail from an existing session notice."""
+    session_ids = set(sessions)
+    if project_id and session_ids:
+        await _refresh_open_mentions(repo, project_id, utc_now(), session_ids=session_ids)
+
+
+async def _refresh_open_mentions(
+    repo, project_id: str, now: datetime, *,
+    session_ids: set[str] | None = None, acked_names: set[str] | None = None,
+) -> None:
+    """Recount affected open inboxes. New inboxes are detected on their next prompt."""
+    from aiteam.storage.channel_identities import ChannelIdentityStore
+
+    rows, _ = await repo.list_notices(
+        statuses=OPEN_STATUSES, catalog_ids=_MENTIONS.catalog_ids, project_ids=[project_id],
     )
-    if not _MENTIONS.applies(base):
-        return
-    hosts: set[str] = set()
-    for prefix in _MENTIONS.scope(base).prefixes:
-        rows, _ = await repo.list_notices(
-            statuses=OPEN_STATUSES, catalog_ids=_MENTIONS.catalog_ids, key_prefix=prefix,
+    if session_ids is not None:
+        rows = [row for row in rows if row.session_id in session_ids]
+    identities = {
+        identity.session_id: identity for identity in await ChannelIdentityStore(repo.db_url).get_many(
+            (row.session_id for row in rows if row.session_id), project_id=project_id,
         )
-        hosts.update(row.host for row in rows)
-    for host in sorted(hosts & _MENTIONS.hosts):
-        ctx = replace(base, host=host)
+    }
+    targets: dict[tuple[str, MentionInbox], None] = {}
+    for row in rows:
+        if row.host not in _MENTIONS.hosts:
+            continue
+        if row.session_id:
+            identity = identities.get(row.session_id)
+            if identity is None or (acked_names is not None and acked_names.isdisjoint(identity.inbox_names)):
+                continue
+            inbox = MentionInbox(identity.name, identity.session_id)
+        else:
+            reader = legacy_mention_reader(row.host)
+            if acked_names is None or reader not in acked_names:
+                continue
+            inbox = MentionInbox(reader)
+        if offered(row, inbox, project_id):
+            targets[row.host, inbox] = None
+    for host, inbox in targets:
+        ctx = DetectContext(
+            host=host, event="", source="", session_id=inbox.session_id, cwd="", project_id=project_id,
+            facts={}, now=now, repo=repo, mention_inbox=inbox,
+        )
         await apply_runs(repo, await run_detectors(ctx, [_MENTIONS]), now, host=host)
 
 
 async def refresh(repo, *, host: str = "cc", now: datetime | None = None, registry=None) -> None:
     """``fresh=1``: run every detector that can run without a session."""
     now = now or utc_now()
+    # An explicit inspection is about the service's own installation, without a calling hook.
     ctx = DetectContext(
         host=host, event="", source="", session_id="", cwd="", project_id="",
         facts={}, now=now, repo=repo,
+        codex=await asyncio.to_thread(resolve_installation) if host == "codex" else None,
     )
     runs = await run_detectors(ctx, selected(ctx, None, fresh=True, registry=registry), budget_s=3.0)
     await apply_runs(repo, runs, now, host=host)

@@ -1,40 +1,59 @@
-"""E14 api_version_stale: the running service is older than the installed package."""
+"""E14: a newer installation or changed Python sources awaiting a restart."""
 
 from __future__ import annotations
 
 import asyncio
-import re
-from pathlib import Path
+import os
+import time
 
 import aiteam
+from aiteam.runtime import registry, restart, source_snapshot, upgrade
 from aiteam.services.notices.detectors import DetectContext, Finding, NoDataError, Scope
-
-_VERSION = re.compile(r"""^__version__\s*=\s*["']([^"']+)["']""", re.MULTILINE)
-_cache: dict[str, object] = {}
+from aiteam.services.notices.install_scope import database_path
 
 
-def _package_init() -> Path:
-    return Path(aiteam.__file__).with_name("__init__.py")
+def _pending_upgrade(db_url: str, deadline: float) -> list[Finding]:
+    if registry.runtime_manager() != "on_demand":
+        return []
+    database = database_path(db_url)
+    if not database:
+        return []
+    registered = registry.load(database)
+    if not registered:
+        raise NoDataError
+    if registered.pid != os.getpid():
+        return []
+    running = aiteam.__version__
+    live = registered.model_copy(update={"version": running})
+    disk = upgrade.pending_version(live, registered)
+    if disk is None:
+        raise NoDataError
+    if not disk:
+        return []
+    count = restart.busy_in_database(database, deadline)
+    if count is None:
+        raise NoDataError
+    return [Finding(
+        catalog_id="api_version_stale", key=f"api_version_stale:{running}:{disk}",
+        variant="busy" if count else "", params={"old": f"v{running}", "ver": f"v{disk}", "n": count},
+    )]
 
 
-def _disk_version() -> str | None:
-    """Re-read ``__version__`` from the package on disk (editable installs too)."""
-    path = _package_init()
+def _find(db_url: str, deadline: float) -> list[Finding]:
+    # A verified version upgrade has more specific instructions. A source
+    # checkout can change without a version bump or an installer handoff.
     try:
-        mtime = path.stat().st_mtime_ns
-        if _cache.get("mtime") == mtime:
-            return _cache.get("version")  # type: ignore[return-value]
-        match = _VERSION.search(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError):
-        return None
-    version = match.group(1) if match else None
-    _cache.update(mtime=mtime, version=version)
-    return version
+        pending = _pending_upgrade(db_url, deadline)
+    except NoDataError:
+        if not source_snapshot.update_hint():
+            raise
+    else:
+        if pending or not source_snapshot.update_hint():
+            return pending
+    return [Finding(catalog_id="api_version_stale", key=f"api_version_stale:source:{os.getpid()}", variant="source")]
 
 
 class ApiVersionDetector:
-    """Compare the in-process version with the one on disk."""
-
     name = "api_version"
     catalog_ids = ("api_version_stale",)
     timing = frozenset({"session_start", "prompt"})
@@ -48,14 +67,4 @@ class ApiVersionDetector:
         return Scope(prefixes=("api_version_stale:",))
 
     async def detect(self, ctx: DetectContext) -> list[Finding]:
-        disk = await asyncio.to_thread(_disk_version)
-        if not disk:
-            raise NoDataError
-        running = aiteam.__version__
-        if disk == running:
-            return []
-        return [Finding(
-            catalog_id="api_version_stale",
-            key=f"api_version_stale:{running}:{disk}",
-            params={"old": f"v{running}", "ver": f"v{disk}"},
-        )]
+        return await asyncio.to_thread(_find, ctx.repo.db_url, time.monotonic() + self.timeout_s)

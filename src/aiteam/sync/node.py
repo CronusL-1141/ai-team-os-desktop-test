@@ -39,9 +39,12 @@ import sys
 from pathlib import Path
 
 from pydantic import ValidationError
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
 
 from aiteam.storage.partition import edge_origins
+from aiteam.sync import context as sync_context
 from aiteam.types import GovernanceScope, NodeIdentity, NodeMode, NodeRegistration, NodeRole, NodeStatus
 
 logger = logging.getLogger(__name__)
@@ -173,6 +176,29 @@ def load_node_status(path: Path, registration: NodeRegistration | None = None) -
     return decide(identity, problem, registration, hardware_uuid() if needs_hardware else None)
 
 
+def stored_node_status(db_path: Path) -> NodeStatus:
+    """How the node of the database at ``db_path`` runs, read without writing to it (blocking)."""
+    engine = create_engine(f"sqlite:///{db_path.absolute().as_uri()}?mode=ro&uri=true")
+    try:
+        with engine.connect() as conn:
+            registration = registered_node(conn)
+    except OperationalError:  # a database from before the record existed
+        registration = None
+    finally:
+        engine.dispose()
+    return load_node_status(node_file(db_path), registration)
+
+
+def run_as_stored_node(db_path: Path) -> None:
+    """Make this process the node the database at ``db_path`` belongs to, as its API is.
+
+    For a command that works on a database of its own accord: without it, every row of
+    a node that syncs would pass for this node's, its other nodes' included.
+    """
+    status = stored_node_status(db_path)
+    sync_context.set_process_node(status.node_id, status.role.value, own_origins=governance_scope(status).origins)
+
+
 def new_node_identity(name: str, role: NodeRole, *, center_url: str = "") -> NodeIdentity:
     """A fresh identity for this machine: ``<name>-<4 hex>``, bound to its hardware."""
     machine = hardware_uuid()
@@ -195,8 +221,8 @@ def governance_scope(status: NodeStatus) -> GovernanceScope:
     """Standalone governs everything; a sync node only its own session rows.
 
     Session governance (liveness, resetting stuck agents, closing stale session
-    teams, running wakes) belongs to the node the session runs on: only it sees the
-    transcripts and processes. Rows with an empty origin predate the sync; they come
+    teams) belongs to the node the session runs on: only it sees the transcripts
+    and processes. Rows with an empty origin predate the sync; they come
     from the baseline copy of the edge's database, so the edge governs them and the
     center leaves them alone. Shared-face governance runs on the center (and
     standalone) only. A node whose identity is held keeps its scope; an unbound one

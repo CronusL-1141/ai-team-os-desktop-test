@@ -94,7 +94,7 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Source verification timestamp"),
         "effective_from": FieldSpec(PRICING_NON_NUMERIC, note="Published start, unknown stays null"),
         "effective_until": FieldSpec(PRICING_NON_NUMERIC, note="Published end, unknown stays null"),
-        "notes": FieldSpec(PRICING_NON_NUMERIC, note="Source and applicability limitations"),
+        "notes": FieldSpec(PRICING_NON_NUMERIC, note="Source and applicability limitations; marks fetched rates"),
     }),
     PricingSurface("PricingUnpricedModel", {
         "model": FieldSpec(PRICING_NON_NUMERIC, note="Exact unpriced model identity"),
@@ -121,6 +121,42 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "unpriced_models": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUnpricedModel contracts"),
         "speed_modes": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingSpeedMode rules, not observed usage"),
     }),
+    PricingSurface("PricingCatalogChoice", {
+        "catalog": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingCatalog in use"),
+        "origin": FieldSpec(PRICING_NON_NUMERIC, note="Explicit path, configuration, local refresh or bundled"),
+        "local_problem": FieldSpec(PRICING_NON_NUMERIC, note="Why a local catalog file present was not used"),
+    }),
+    PricingSurface("PricingRefreshDiagnostics", {
+        "outcome": FieldSpec(PRICING_NON_NUMERIC, note="How the refresh ended; null while it has not"),
+        "error": FieldSpec(PRICING_NON_NUMERIC, note="Why it failed, as a code"),
+        "error_model": FieldSpec(PRICING_NON_NUMERIC, note="Model a failed check named, model-name characters only"),
+        "error_status": FieldSpec(PRICING_NON_NUMERIC, note="HTTP status label of an http_status failure"),
+        "skipped": FieldSpec("count", note="Table models left out, counted by reason"),
+    }),
+    PricingSurface("PricingRefreshAttempt", {
+        "started_at": FieldSpec(PRICING_NON_NUMERIC, note="When the refresh attempt started"),
+        "outcome": FieldSpec(PRICING_NON_NUMERIC, note="PricingRefreshDiagnostics field, recorded flat"),
+        "error": FieldSpec(PRICING_NON_NUMERIC, note="PricingRefreshDiagnostics field, recorded flat"),
+        "error_model": FieldSpec(PRICING_NON_NUMERIC, note="PricingRefreshDiagnostics field, recorded flat"),
+        "error_status": FieldSpec(PRICING_NON_NUMERIC, note="PricingRefreshDiagnostics field, recorded flat"),
+        "skipped": FieldSpec("count", note="PricingRefreshDiagnostics count, recorded flat"),
+    }),
+    PricingSurface("PricingAutoUpdate", {
+        "enabled": FieldSpec(PRICING_NON_NUMERIC, note="User switch for the automatic catalog refresh"),
+        "last_attempt": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingRefreshAttempt, recorded whole"),
+        "last_success_at": FieldSpec(PRICING_NON_NUMERIC, note="Last refresh whose table passed every check"),
+    }),
+    PricingSurface("PricingAutoUpdateSwitch", {
+        "enabled": FieldSpec(PRICING_NON_NUMERIC, note="Strict boolean switch, the only field of the body"),
+    }),
+    PricingSurface("PricingCatalogInUse", {
+        "version": FieldSpec(PRICING_NON_NUMERIC, note="Version of the catalog in use at the read"),
+        "catalog_sha256": FieldSpec(PRICING_NON_NUMERIC, note="Content hash of that catalog"),
+        "verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Verification or fetch timestamp of the catalog"),
+        "origin": FieldSpec(PRICING_NON_NUMERIC, note="Bundled, refreshed locally or configured"),
+        "verification": FieldSpec(PRICING_NON_NUMERIC, note="Verified by a person or fetched unreviewed"),
+        "local_problem": FieldSpec(PRICING_NON_NUMERIC, note="Why a local catalog file present was not used"),
+    }),
     PricingSurface("PricingRequestLine", {
         "request_id": FieldSpec(PRICING_NON_NUMERIC, note="Distinct request identity"),
         "model": FieldSpec(PRICING_NON_NUMERIC, note="Requested model identity"),
@@ -144,10 +180,11 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "rate_record": FieldSpec(PRICING_NON_NUMERIC, note="Exact PricingRateRecord applied"),
     }),
     PricingSurface("PricingVerificationSignal", {
-        "model": FieldSpec(PRICING_NON_NUMERIC, note="Model actually present in the latest sample"),
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Model of requests actually in the estimate"),
         "canonical_model": FieldSpec(PRICING_NON_NUMERIC, note="Exact catalog alias resolution"),
         "status": FieldSpec(PRICING_NON_NUMERIC, note="Applied-rate verification age state"),
         "verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Oldest usable applied-rate verification timestamp"),
+        "verification": FieldSpec(PRICING_NON_NUMERIC, note="Fetched when any applied rate was fetched unreviewed"),
         "missing_price": FieldSpec(PRICING_NON_NUMERIC, note="Independent incomplete-price signal"),
     }),
     PricingSurface("PricingQuoteResponse", {
@@ -165,6 +202,58 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "items": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingQuoteItem contracts"),
         "missing_models": FieldSpec(PRICING_NON_NUMERIC, note="Model identities still lacking a price"),
     }),
+    PricingSurface("PricingClaudeRates", {
+        "input": FieldSpec("usd_per_million"),
+        "output": FieldSpec("usd_per_million"),
+        "cache_write_5m": FieldSpec("usd_per_million"),
+        "cache_write_1h": FieldSpec("usd_per_million"),
+        "cache_read": FieldSpec("usd_per_million"),
+    }),
+    PricingSurface("PricingClaudeRateRecord", {
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Exact Claude API model ID"),
+        "speed": FieldSpec(PRICING_NON_NUMERIC, note="Response speed"),
+        "min_input_tokens": FieldSpec("token", metric="usage_sum", note="Inclusive prompt minimum"),
+        "max_input_tokens": FieldSpec("token", metric="usage_sum", note="Inclusive prompt maximum"),
+        "rates": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingClaudeRates contract"),
+        "source_url": FieldSpec(PRICING_NON_NUMERIC, note="Official Claude rate source"),
+        "verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Time the source was checked"),
+        "effective_from": FieldSpec(PRICING_NON_NUMERIC, note="Start of a documented rate change"),
+    }),
+    PricingSurface("PricingClaudeUnpricedModel", {
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Observed model without a verified rate"),
+        "reason": FieldSpec(PRICING_NON_NUMERIC, note="Reason the ID is not priced"),
+        "source_url": FieldSpec(PRICING_NON_NUMERIC, note="Official model reference checked"),
+        "verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Time the reference was checked"),
+    }),
+    PricingSurface("PricingClaudeCatalog", {
+        "schema_version": FieldSpec(PRICING_NON_NUMERIC, note="Literal catalog format version"),
+        "version": FieldSpec(PRICING_NON_NUMERIC, note="Claude rate snapshot identity"),
+        "in_use_from": FieldSpec(PRICING_NON_NUMERIC, note="Earliest complete Claude price snapshot"),
+        "currency": FieldSpec(PRICING_NON_NUMERIC, note="Currency identity"),
+        "records": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingClaudeRateRecord rows"),
+        "unpriced_models": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingClaudeUnpricedModel rows"),
+    }),
+    PricingSurface("PricingClaudeRequest", {
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Observed model ID"),
+        "speed": FieldSpec(PRICING_NON_NUMERIC, note="Actual usage.speed on this response"),
+        "bucket_epoch": FieldSpec("count", note="UTC seconds since the Unix epoch selecting the applicable rate"),
+        "service_tier": FieldSpec(PRICING_NON_NUMERIC, note="Separate service class, never a speed alias"),
+        "input_tokens": FieldSpec("token", metric="usage_sum", note="Excludes cache reads and writes"),
+        "output_tokens": FieldSpec("token", metric="usage_sum"),
+        "cache_read_input_tokens": FieldSpec("token", metric="usage_sum"),
+        "cache_creation_input_tokens": FieldSpec("token", metric="usage_sum", note="Check against both durations"),
+        "ephemeral_5m_input_tokens": FieldSpec("token", metric="usage_sum"),
+        "ephemeral_1h_input_tokens": FieldSpec("token", metric="usage_sum"),
+    }),
+    PricingSurface("PricingClaudeBucket", {
+        "amount_pico_usd": FieldSpec("money_usd", note="Priced requests in trillionths of a dollar"),
+        "priced_requests": FieldSpec("count"),
+    }),
+    PricingSurface("PricingClaudeQuote", {
+        "amount_pico_usd": FieldSpec("money_usd", note="One unit is 10^-12 USD"),
+        "reason": FieldSpec(PRICING_NON_NUMERIC, note="Why the request could not be priced"),
+        "rate_record": FieldSpec(PRICING_NON_NUMERIC, note="Applied PricingClaudeRateRecord and provenance"),
+    }),
     PricingSurface("PricingAccount", {
         "account_key": FieldSpec(PRICING_NON_NUMERIC, note="One-way account identity digest"),
         "label": FieldSpec(PRICING_NON_NUMERIC, note="Local account display label"),
@@ -179,41 +268,6 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "resets_at": FieldSpec(PRICING_NON_NUMERIC, note="Usage window reset timestamp"),
         "observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Snapshot observation timestamp"),
         "source": FieldSpec(PRICING_NON_NUMERIC, note="Snapshot source identity"),
-    }),
-    PricingSurface("PricingUsageEntry", {
-        "launch_id": FieldSpec(PRICING_NON_NUMERIC, note="Exact launch-requested pricing provenance reference"),
-        "model_source": FieldSpec(PRICING_NON_NUMERIC, note="Observed model provenance, absent in legacy entries"),
-        "service_tier_source": FieldSpec(
-            PRICING_NON_NUMERIC, note="Observed tier provenance or explicit standard assumption",
-        ),
-        "occurred_at": FieldSpec(PRICING_NON_NUMERIC, note="Individual request usage timestamp"),
-        "request": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingRequestLine contract"),
-    }),
-    PricingSurface("PricingUsageBatch", {
-        "batch_id": FieldSpec(PRICING_NON_NUMERIC, note="Immutable request batch identity"),
-        "account_key": FieldSpec(PRICING_NON_NUMERIC, note="Account identity digest"),
-        "start_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Interval start snapshot identity"),
-        "end_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Interval end snapshot identity"),
-        "coverage": FieldSpec(PRICING_NON_NUMERIC, note="Local sample or user-confirmed account coverage"),
-        "coverage_statement": FieldSpec(PRICING_NON_NUMERIC, note="User confirmation evidence"),
-        "coverage_confirmed_at": FieldSpec(PRICING_NON_NUMERIC, note="Explicit coverage confirmation timestamp"),
-        "entries": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUsageEntry records"),
-    }),
-    PricingSurface("PricingAccountEstimate", {
-        "batch_id": FieldSpec(PRICING_NON_NUMERIC, note="Immutable priced batch identity"),
-        "account_key": FieldSpec(PRICING_NON_NUMERIC, note="Account identity digest"),
-        "start_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Interval start snapshot identity"),
-        "end_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Interval end snapshot identity"),
-        "coverage": FieldSpec(PRICING_NON_NUMERIC, note="Coverage confirmation status"),
-        "coverage_statement": FieldSpec(PRICING_NON_NUMERIC, note="Coverage confirmation evidence"),
-        "coverage_confirmed_at": FieldSpec(PRICING_NON_NUMERIC, note="Coverage confirmation timestamp"),
-        "interval_start": FieldSpec(PRICING_NON_NUMERIC, note="Sample interval start"),
-        "interval_end": FieldSpec(PRICING_NON_NUMERIC, note="Sample interval end"),
-        "delta_used_percent": FieldSpec("percent"),
-        "quote": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingQuoteResponse contract"),
-        "estimated_full_week_usd": FieldSpec("money_usd", note="Conditional equivalent, null when ineligible"),
-        "status": FieldSpec(PRICING_NON_NUMERIC, note="Conditional estimate eligibility"),
-        "reason": FieldSpec(PRICING_NON_NUMERIC, note="Reason an estimate is unavailable"),
     }),
     PricingSurface("PricingMonitorSettings", {
         "enabled": FieldSpec(PRICING_NON_NUMERIC, note="Saved choice; verified new accounts start prediction"),
@@ -231,31 +285,6 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "last_error": FieldSpec(PRICING_NON_NUMERIC, note="Curated capture error or pause reason"),
         "last_skipped_at": FieldSpec(PRICING_NON_NUMERIC, note="Latest due round skipped for no local Codex activity"),
     }),
-    PricingSurface("PricingPlanSample", {
-        "pricing_mode": FieldSpec(PRICING_NON_NUMERIC, note="Explicit standard API equivalent, not observed charge"),
-        "catalog_version": FieldSpec(PRICING_NON_NUMERIC, note="Immutable rate catalog version"),
-        "catalog_sha256": FieldSpec(PRICING_NON_NUMERIC, note="Exact rate catalog content hash"),
-        "interval_start": FieldSpec(PRICING_NON_NUMERIC, note="Exclusive request observation cutoff"),
-        "interval_end": FieldSpec(PRICING_NON_NUMERIC, note="Inclusive request observation cutoff"),
-        "entries": FieldSpec(PRICING_NON_NUMERIC, note="Registered per-response PricingUsageEntry records"),
-        "quotes": FieldSpec(PRICING_NON_NUMERIC, note="PricingQuoteResponse records with applied rates"),
-        "complete": FieldSpec(PRICING_NON_NUMERIC, note="All relevant usage is identified and priced"),
-    }),
-    PricingSurface("PricingPlanSnapshot", {
-        "snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Immutable identity shared with native quota observation"),
-        "account_key": FieldSpec(PRICING_NON_NUMERIC, note="One-way account identity digest"),
-        "limit_id": FieldSpec(PRICING_NON_NUMERIC, note="Native usage bucket identity"),
-        "window_duration_ms": FieldSpec("duration_ms"),
-        "resets_at": FieldSpec(PRICING_NON_NUMERIC, note="Usage window reset timestamp"),
-        "observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Quota observation and usage cutoff"),
-        "used_percent": FieldSpec("percent"),
-        "source": FieldSpec(PRICING_NON_NUMERIC, note="Local native response evidence source"),
-        "activity_scope": FieldSpec(PRICING_NON_NUMERIC, note="Account source bucket mode and rate hash binding"),
-        "activity_binding_at": FieldSpec(PRICING_NON_NUMERIC, note="Forward-only dollar baseline timestamp"),
-        "activity_usd": FieldSpec("money_usd", note="Complete cumulative equivalent within the binding"),
-        "prediction_activity_usd": FieldSpec("money_usd", note="Known priced cycle sum; missing contributes zero"),
-        "pricing": FieldSpec(PRICING_NON_NUMERIC, note="Independent PricingPlanSample evidence"),
-    }),
     PricingSurface("PricingPlanAnchorReset", {
         "limit_id": FieldSpec(PRICING_NON_NUMERIC, note="Explicitly selected main quota bucket"),
         "window_duration_ms": FieldSpec("duration_ms"),
@@ -271,34 +300,122 @@ PRICING_SURFACES: tuple[PricingSurface, ...] = (
         "reset_at": FieldSpec(PRICING_NON_NUMERIC, note="Explicit manual action time"),
         "revision": FieldSpec("count", note="Idempotent persisted anchor revision"),
     }),
+    PricingSurface("PricingCatalogPeriod", {
+        "in_use_from": FieldSpec(PRICING_NON_NUMERIC, note="Moment this catalog came into use here"),
+        "catalog": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingCatalog contract, kept whole"),
+    }),
+    PricingSurface("PricingUsageCharge", {
+        "response_id": FieldSpec(PRICING_NON_NUMERIC, note="Recorded response being priced"),
+        "source_id": FieldSpec(PRICING_NON_NUMERIC, note="Thread it counts under, null if its record names none"),
+        "status": FieldSpec(PRICING_NON_NUMERIC, note="Priced for good, provisionally or not at all"),
+        "catalog_from": FieldSpec(PRICING_NON_NUMERIC, note="PricingCatalogPeriod priced at, or last tried"),
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Original model identity"),
+        "canonical_model": FieldSpec(PRICING_NON_NUMERIC, note="Resolved exact model, null if unknown"),
+        "service_tier": FieldSpec(PRICING_NON_NUMERIC, note="Service tier priced at"),
+        "tier_basis": FieldSpec(PRICING_NON_NUMERIC, note="Stated by the log, requested at launch or assumed"),
+        "amount_usd": FieldSpec("money_usd", note="Null without a price"),
+        "rate_verified_at": FieldSpec(PRICING_NON_NUMERIC, note="Verification timestamp of the applied rate"),
+        "rate_verification": FieldSpec(PRICING_NON_NUMERIC, note="Verified by a person or fetched unreviewed"),
+    }),
+    PricingSurface("PricingPlanCatalogUse", {
+        "version": FieldSpec(PRICING_NON_NUMERIC, note="Rate catalog version"),
+        "catalog_sha256": FieldSpec(PRICING_NON_NUMERIC, note="Rate catalog content hash"),
+        "in_use_from": FieldSpec(PRICING_NON_NUMERIC, note="Moment that catalog came into use"),
+        "request_count": FieldSpec("count", note="Requests of the estimate priced at it"),
+    }),
+    PricingSurface("PricingUsageTransferRow", {
+        "harness": FieldSpec(PRICING_NON_NUMERIC, note="Session host"),
+        "session": FieldSpec(PRICING_NON_NUMERIC, note="Host-native session ID"),
+        "agent": FieldSpec(PRICING_NON_NUMERIC, note="Host-native member ID if any"),
+        "bucket": FieldSpec("count", note="UTC seconds since the Unix epoch at the start of a quarter"),
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Original model"),
+        "tier": FieldSpec(PRICING_NON_NUMERIC, note="Original service tier"),
+        "input_tokens": FieldSpec("token", metric="usage_sum"),
+        "output_tokens": FieldSpec("token", metric="usage_sum"),
+        "cache_creation_tokens": FieldSpec("token", metric="usage_sum"),
+        "cache_read_tokens": FieldSpec("token", metric="usage_sum"),
+        "requests": FieldSpec("count"),
+        "amount_pico_usd": FieldSpec("money_usd", note="Original settled amount in trillionths of a dollar"),
+        "priced_requests": FieldSpec("count"),
+        "assumed_tier_requests": FieldSpec("count"),
+        "project": FieldSpec("count", note="Zero-based index into the project list"),
+        "measured_at": FieldSpec(PRICING_NON_NUMERIC, note="Original UTC measurement timestamp"),
+    }),
+    PricingSurface("PricingUsageTransferFile", {
+        "computer": FieldSpec(PRICING_NON_NUMERIC, note="Hardware digest and display name"),
+        "exported_at": FieldSpec(PRICING_NON_NUMERIC, note="UTC snapshot time"),
+        "first_catalog": FieldSpec(PRICING_NON_NUMERIC, note="Catalog version and initial UTC timestamp"),
+        "claude_first_catalog": FieldSpec(PRICING_NON_NUMERIC, note="First Claude catalog and its UTC start"),
+        "projects": FieldSpec(PRICING_NON_NUMERIC, note="Project names and original IDs"),
+        "rows": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUsageTransferRow cells"),
+        "digest": FieldSpec(PRICING_NON_NUMERIC, note="Content digest"),
+    }),
+    PricingSurface("PricingUsageSeriesValue", {
+        "amount_usd": FieldSpec("money_usd", note="API equivalent of the priced requests, null without any"),
+        "priced_requests": FieldSpec("count"),
+        "unpriced_requests": FieldSpec("count", note="Requests contributing no dollars"),
+        "assumed_tier_requests": FieldSpec("count", note="Priced ones whose log names no tier"),
+    }),
+    PricingSurface("PricingUsageSeriesBucket", {
+        "start": FieldSpec(PRICING_NON_NUMERIC, note="The usage series' step: a local day or hour"),
+        "values": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUsageSeriesValue by group key"),
+        "unpriced": FieldSpec("count", note="Requests without an amount by host and model"),
+    }),
+    PricingSurface("PricingUnpricedUsage", {
+        "key": FieldSpec(PRICING_NON_NUMERIC, note="The host and model as a bucket names them"),
+        "harness": FieldSpec(PRICING_NON_NUMERIC, note="Host the requests ran under"),
+        "model": FieldSpec(PRICING_NON_NUMERIC, note="Observed model, null if its log names none"),
+        "requests": FieldSpec("count", note="Requests without an amount over the series"),
+    }),
+    PricingSurface("PricingCatalogVersion", {
+        "harness": FieldSpec(PRICING_NON_NUMERIC, note="Host whose local amounts use this price list"),
+        "version": FieldSpec(PRICING_NON_NUMERIC, note="Current local version of that host's price list"),
+    }),
+    PricingSurface("PricingFirstCatalog", {
+        "harness": FieldSpec(PRICING_NON_NUMERIC, note="Host the price history applies to"),
+        "origin": FieldSpec(PRICING_NON_NUMERIC, note="Machine that noted the catalog"),
+        "version": FieldSpec(PRICING_NON_NUMERIC, note="Version of the first catalog noted there"),
+        "in_use_from": FieldSpec(PRICING_NON_NUMERIC, note="Local moment it came into use"),
+    }),
+    PricingSurface("PricingUsageSeries", {
+        "basis": FieldSpec(PRICING_NON_NUMERIC, note="API-equivalent pricing basis, not a bill"),
+        "currency": FieldSpec(PRICING_NON_NUMERIC, note="Currency identity"),
+        "buckets": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUsageSeriesBucket per step"),
+        "unpriced": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingUnpricedUsage, the most first"),
+        "unpriced_hosts": FieldSpec(PRICING_NON_NUMERIC, note="Hosts with usage here and no amount anywhere"),
+        "pending_requests": FieldSpec("count", note="This machine's requests still to be priced"),
+        "catalog_version": FieldSpec(PRICING_NON_NUMERIC, note="Current Codex version for older clients"),
+        "catalog_versions": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingCatalogVersion per local host"),
+        "first_catalogs": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingFirstCatalog per machine"),
+    }),
     PricingSurface("PricingPlanCapacityEstimate", {
-        "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample rate metadata, not cycle coverage"),
-        "assumed_tier_request_count": FieldSpec("count"),
-        "requested_tier_request_count": FieldSpec("count"),
-        "priced_request_count": FieldSpec("count"),
-        "unpriced_models": FieldSpec(PRICING_NON_NUMERIC, note="Cycle models the catalog cannot price, named"),
-        "unpriced_request_count": FieldSpec("count", note="Cycle requests contributing no dollars"),
         "account_key": FieldSpec(PRICING_NON_NUMERIC, note="One-way account identity digest"),
         "limit_id": FieldSpec(PRICING_NON_NUMERIC, note="Native usage bucket identity"),
         "window_duration_ms": FieldSpec("duration_ms"),
         "resets_at": FieldSpec(PRICING_NON_NUMERIC, note="Usage window reset timestamp"),
         "observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Latest quota observation timestamp"),
         "used_percent": FieldSpec("percent"),
+        "status": FieldSpec(PRICING_NON_NUMERIC, note="Whether an amount can be given"),
+        "reason_code": FieldSpec(PRICING_NON_NUMERIC, note="What is missing from the amount, or why there is none"),
+        "source": FieldSpec(PRICING_NON_NUMERIC, note="Local native response evidence source"),
         "estimated_total_usd": FieldSpec("money_usd", note="Conditional sample-equivalent full window capacity"),
-        "prediction_basis": FieldSpec(PRICING_NON_NUMERIC, note="Explicit fixed-cycle missing-zero assumption"),
         "delta_usd": FieldSpec("money_usd", note="Complete priced usage over exactly the percentage interval"),
-        "last_estimated_total_usd": FieldSpec("money_usd", note="Latest valid same-window same-basis estimate"),
-        "last_estimate_observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Latest valid estimate timestamp"),
         "delta_used_percent": FieldSpec("percent"),
-        "start_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Aligned interval baseline identity"),
-        "end_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Aligned interval latest identity"),
-        "interval_start": FieldSpec(PRICING_NON_NUMERIC, note="Aligned interval baseline timestamp"),
-        "status": FieldSpec(PRICING_NON_NUMERIC, note="Estimate eligibility"),
-        "source": FieldSpec(PRICING_NON_NUMERIC, note="Native local response source"),
-        "pricing_mode": FieldSpec(PRICING_NON_NUMERIC, note="Explicit API equivalent assumption"),
-        "catalog_version": FieldSpec(PRICING_NON_NUMERIC, note="Rate version used throughout this binding"),
-        "catalog_sha256": FieldSpec(PRICING_NON_NUMERIC, note="Content hash used throughout this binding"),
-        "reason_code": FieldSpec(PRICING_NON_NUMERIC, note="Unavailable or incomplete evidence reason"),
+        "interval_start": FieldSpec(PRICING_NON_NUMERIC, note="Window start, or the sample the user counts from"),
+        "start_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="That sample's identity, null for the window start"),
+        "end_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Latest observation identity"),
+        "pending_file_count": FieldSpec("count", note="Session logs of the interval not read yet"),
+        "pending_bytes": FieldSpec("count", note="Unread bytes of those logs: reading progress, not usage"),
+        "pending_request_count": FieldSpec("count", note="Requests of the interval read but not priced yet"),
+        "priced_request_count": FieldSpec("count"),
+        "assumed_tier_request_count": FieldSpec("count"),
+        "requested_tier_request_count": FieldSpec("count"),
+        "unpriced_models": FieldSpec(PRICING_NON_NUMERIC, note="Models no catalog so far prices, named"),
+        "unpriced_request_count": FieldSpec("count", note="Requests contributing no dollars"),
+        "unattributed_request_count": FieldSpec("count", note="Usage no one account can claim, not in delta_usd"),
+        "pricing_mode": FieldSpec(PRICING_NON_NUMERIC, note="Where the requests' tiers come from"),
+        "price_catalogs": FieldSpec(PRICING_NON_NUMERIC, note="Registered PricingPlanCatalogUse records"),
+        "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="How the applied rates were verified"),
     }),
 )
 
@@ -320,216 +437,209 @@ PRICING_FRONTEND_SURFACES: tuple[PricingFrontendSurface, ...] = (
         identifiers={
             "PricingAccount": FieldSpec(PRICING_NON_NUMERIC, note="Shared account schema"),
             "PricingAccountsData": FieldSpec(PRICING_NON_NUMERIC, note="Account list and current identity envelope"),
-            "PricingQuotaSnapshot": FieldSpec(PRICING_NON_NUMERIC, note="Shared snapshot schema"),
-            "PricingRequestLine": FieldSpec(PRICING_NON_NUMERIC, note="Shared request schema"),
-            "PricingUsageEntry": FieldSpec(PRICING_NON_NUMERIC, note="Shared timed request schema"),
-            "PricingUsageBatch": FieldSpec(PRICING_NON_NUMERIC, note="Shared immutable batch schema"),
-            "PricingRates": FieldSpec(PRICING_NON_NUMERIC, note="Shared per-million rates schema"),
-            "PricingRateRecord": FieldSpec(PRICING_NON_NUMERIC, note="Shared rate provenance schema"),
-            "PricingQuoteItem": FieldSpec(PRICING_NON_NUMERIC, note="Shared quote item schema"),
             "PricingVerificationSignal": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample verification metadata"),
             "missing_price": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample price gap indication"),
-            "PricingQuoteResponse": FieldSpec(PRICING_NON_NUMERIC, note="Shared quote schema"),
-            "PricingAccountEstimate": FieldSpec(PRICING_NON_NUMERIC, note="Shared conditional estimate schema"),
             "PricingMonitorSettings": FieldSpec(PRICING_NON_NUMERIC, note="Shared monitor settings schema"),
             "PricingMonitorState": FieldSpec(PRICING_NON_NUMERIC, note="Shared monitor state schema"),
-            "CapturedAccount": FieldSpec(PRICING_NON_NUMERIC, note="Capture response: account and new snapshots"),
-            "input_tokens": FieldSpec("token", metric="usage_sum"),
-            "output_tokens": FieldSpec("token", metric="usage_sum"),
-            "cached_input_tokens": FieldSpec("token", metric="usage_sum"),
-            "cache_write_input_tokens": FieldSpec("token", metric="usage_sum"),
-            "min_input_tokens": FieldSpec("token", metric="usage_sum"),
-            "max_input_tokens": FieldSpec("token", metric="usage_sum"),
-            "amount_usd": FieldSpec("money_usd"),
-            "total_usd": FieldSpec("money_usd"),
-            "priced_subtotal_usd": FieldSpec("money_usd"),
-            "estimated_full_week_usd": FieldSpec("money_usd"),
-            "USD": FieldSpec(PRICING_NON_NUMERIC, note="Literal currency identity"),
+            "CapturedAccount": FieldSpec(PRICING_NON_NUMERIC, note="Capture response: the account it confirmed"),
         },
-        interfaces=(
-            "PricingAccount", "PricingQuotaSnapshot", "PricingRequestLine", "PricingUsageEntry",
-            "PricingUsageBatch", "PricingRates", "PricingRateRecord", "PricingQuoteItem",
-            "PricingQuoteResponse", "PricingAccountEstimate", "PricingVerificationSignal",
-            "PricingMonitorSettings", "PricingMonitorState",
-        ),
+        interfaces=("PricingAccount", "PricingVerificationSignal", "PricingMonitorSettings", "PricingMonitorState"),
         local_interfaces={"PricingAccountsData": {
             "accounts": FieldSpec(PRICING_NON_NUMERIC, note="Account identity list"),
             "current_account_key": FieldSpec(PRICING_NON_NUMERIC, note="Verified current account identity"),
-        }, "AccountUsageDetail": {
-            "account": FieldSpec(PRICING_NON_NUMERIC, note="Account response wrapper"),
-            "snapshot_count": FieldSpec("count", note="Saved quota observations; history is paged separately"),
-            "latest_snapshots": FieldSpec(PRICING_NON_NUMERIC, note="Snapshots of the latest capture"),
-            "estimates": FieldSpec(PRICING_NON_NUMERIC, note="Estimate response wrapper"),
         }, "CapturedAccount": {
             "account": FieldSpec(PRICING_NON_NUMERIC, note="Captured account identity"),
-            "snapshots": FieldSpec(PRICING_NON_NUMERIC, note="Snapshots saved by this capture"),
         }},
-    ),
-    PricingFrontendSurface(
-        "dashboard/src/lib/account-usage.ts",
-        identifiers={
-            "QuotaTrend": FieldSpec(PRICING_NON_NUMERIC, note="Local percentage and time trend result"),
-            "quotaTrends": FieldSpec(PRICING_NON_NUMERIC, note="Derive percentage and time trends without money"),
-            "PricingQuotaSnapshot": FieldSpec(PRICING_NON_NUMERIC, note="Snapshot pair validation"),
-            "PricingUsageBatch": FieldSpec(PRICING_NON_NUMERIC, note="Immutable batch construction"),
-            "PricingUsageEntry": FieldSpec(PRICING_NON_NUMERIC, note="Timed request validation"),
-            "input_tokens": FieldSpec("token", metric="usage_sum"),
-            "output_tokens": FieldSpec("token", metric="usage_sum"),
-            "cached_input_tokens": FieldSpec("token", metric="usage_sum"),
-            "cache_write_input_tokens": FieldSpec("token", metric="usage_sum"),
-        },
-        local_interfaces={
-            "QuotaTrend": {
-                "account_key": FieldSpec(PRICING_NON_NUMERIC, note="Trend account identity"),
-                "limit_id": FieldSpec(PRICING_NON_NUMERIC, note="Trend quota bucket identity"),
-                "resets_at": FieldSpec(PRICING_NON_NUMERIC, note="Trend reset timestamp"),
-                "start_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Trend start snapshot identity"),
-                "end_snapshot_id": FieldSpec(PRICING_NON_NUMERIC, note="Trend end snapshot identity"),
-                "interval_start": FieldSpec(PRICING_NON_NUMERIC, note="Trend sample interval start"),
-                "interval_end": FieldSpec(PRICING_NON_NUMERIC, note="Trend sample interval end"),
-                "window_duration_ms": FieldSpec("duration_ms"),
-                "interval_ms": FieldSpec("duration_ms"),
-                "delta_used_percent": FieldSpec("percent"),
-                "estimated_exhaustion_at": FieldSpec(PRICING_NON_NUMERIC, note="Conditional exhaustion timestamp"),
-                "status": FieldSpec(PRICING_NON_NUMERIC, note="Conditional trend eligibility"),
-            },
-            "AccountImportDraft": {
-                "accountKey": FieldSpec(PRICING_NON_NUMERIC, note="Selected account identity"),
-                "startId": FieldSpec(PRICING_NON_NUMERIC, note="Selected start snapshot identity"),
-                "endId": FieldSpec(PRICING_NON_NUMERIC, note="Selected end snapshot identity"),
-                "raw": FieldSpec(PRICING_NON_NUMERIC, note="Untrusted JSON input text"),
-                "statement": FieldSpec(PRICING_NON_NUMERIC, note="User confirmation statement"),
-                "confirmationKey": FieldSpec(PRICING_NON_NUMERIC, note="Bound confirmation identity"),
-                "confirmedAt": FieldSpec(PRICING_NON_NUMERIC, note="Confirmation timestamp"),
-            },
-            "AccountImportAction": {
-                "type": FieldSpec(PRICING_NON_NUMERIC, note="Reducer action identity"),
-                "field": FieldSpec(PRICING_NON_NUMERIC, note="Edited draft field identity"),
-                "value": FieldSpec(PRICING_NON_NUMERIC, note="Edited input text"),
-                "key": FieldSpec(PRICING_NON_NUMERIC, note="Confirmation identity"),
-                "at": FieldSpec(PRICING_NON_NUMERIC, note="Confirmation timestamp"),
-            },
-        },
     ),
     PricingFrontendSurface(
         "dashboard/src/pages/AccountUsagePage.tsx",
         identifiers={
             "PricingAccount": FieldSpec(PRICING_NON_NUMERIC, note="Account identity used by monitor settings"),
             "PricingPlanCapacityPanel": FieldSpec(PRICING_NON_NUMERIC, note="Independent monetary plan panel"),
+            "PricingCatalogStatusLine": FieldSpec(PRICING_NON_NUMERIC, note="Catalog in use and its refresh switch"),
+        },
+    ),
+    PricingFrontendSurface(
+        "dashboard/src/api/pricingAutoUpdate.ts",
+        identifiers={
+            "PricingAutoUpdate": FieldSpec(PRICING_NON_NUMERIC, note="Registered refresh switch and last attempt"),
+            "PricingRefreshAttempt": FieldSpec(PRICING_NON_NUMERIC, note="Registered attempt, recorded whole"),
+        },
+        interfaces=("PricingAutoUpdate", "PricingRefreshAttempt"),
+    ),
+    PricingFrontendSurface(
+        "dashboard/src/components/usage/PricingCatalogStatusLine.tsx",
+        identifiers={
+            "PricingAutoUpdate": FieldSpec(PRICING_NON_NUMERIC, note="Registered refresh switch and last attempt"),
+            "PricingCatalogInUse": FieldSpec(PRICING_NON_NUMERIC, note="Registered catalog the account read used"),
+            "PricingCatalogStatusLine": FieldSpec(PRICING_NON_NUMERIC, note="Catalog in use and its refresh switch"),
+            "price_catalog": FieldSpec(PRICING_NON_NUMERIC, note="Catalog identity, not an amount"),
         },
     ),
     PricingFrontendSurface(
         "dashboard/src/api/pricingPlanUsage.ts",
         identifiers={
-            "PricingVerificationSignal": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample verification metadata"),
-            "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample rate verification signals"),
+            "PricingAccount": FieldSpec(PRICING_NON_NUMERIC, note="Registered account the detail is about"),
+            "PricingVerificationSignal": FieldSpec(PRICING_NON_NUMERIC, note="Applied rate verification metadata"),
+            "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="Applied rate verification signals"),
+            "price_catalogs": FieldSpec(PRICING_NON_NUMERIC, note="Catalogs the requests were priced at"),
+            "PricingPlanCatalogUse": FieldSpec(PRICING_NON_NUMERIC, note="Registered catalog use of an estimate"),
             "PricingPlanCapacityEstimate": FieldSpec(PRICING_NON_NUMERIC, note="Registered independent plan estimate"),
             "PricingPlanAnchorReset": FieldSpec(PRICING_NON_NUMERIC, note="Registered window reset request"),
             "PricingPlanAnchor": FieldSpec(PRICING_NON_NUMERIC, note="Registered saved reset boundary"),
-            "prediction_basis": FieldSpec(PRICING_NON_NUMERIC, note="Explicit fixed-cycle prediction contract"),
             "estimated_total_usd": FieldSpec("money_usd"),
             "delta_usd": FieldSpec("money_usd"),
-            "last_estimated_total_usd": FieldSpec("money_usd"),
-            "last_estimate_observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Latest valid estimate timestamp"),
+            "PricingCatalogInUse": FieldSpec(PRICING_NON_NUMERIC, note="Registered catalog the account read used"),
+            "price_catalog": FieldSpec(PRICING_NON_NUMERIC, note="Catalog identity, not an amount"),
         },
-        interfaces=("PricingPlanCapacityEstimate", "PricingPlanAnchorReset", "PricingPlanAnchor"),
+        interfaces=(
+            "PricingPlanCatalogUse", "PricingPlanCapacityEstimate", "PricingPlanAnchorReset", "PricingPlanAnchor",
+            "PricingCatalogInUse",
+        ),
         local_interfaces={"AccountPlanPricingDetail": {
+            "account": FieldSpec(PRICING_NON_NUMERIC, note="Account the windows belong to"),
             "pricing_plan_estimates": FieldSpec(PRICING_NON_NUMERIC, note="Independent monetary window estimates"),
-            "plan_estimates": FieldSpec(PRICING_NON_NUMERIC, note="Legacy percentage fallback, not money"),
+            "price_catalog": FieldSpec(PRICING_NON_NUMERIC, note="Identity of the catalog in use at the read"),
         }},
     ),
     PricingFrontendSurface(
         "dashboard/src/components/usage/PricingPlanCapacityPanel.tsx",
         identifiers={
-            "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="Latest sample rate verification signals"),
+            "price_verification": FieldSpec(PRICING_NON_NUMERIC, note="Applied rate verification signals"),
+            "price_catalogs": FieldSpec(PRICING_NON_NUMERIC, note="Catalogs the requests were priced at"),
+            "priceCatalogUse": FieldSpec(PRICING_NON_NUMERIC, note="Requests a catalog priced, and since when"),
             "missing_price": FieldSpec(PRICING_NON_NUMERIC, note="Independent missing-rate indication"),
             "priceSource": FieldSpec(PRICING_NON_NUMERIC, note="Price detail heading"),
-            "priceVerificationScope": FieldSpec(PRICING_NON_NUMERIC, note="Latest local sample scope limitation"),
+            "priceVerificationScope": FieldSpec(PRICING_NON_NUMERIC, note="Pricing rule and local scope limitation"),
             "priceReviewNeeded": FieldSpec(PRICING_NON_NUMERIC, note="Visible price metadata review indication"),
             "priceMissing": FieldSpec(PRICING_NON_NUMERIC, note="Missing-rate explanation"),
             "priceStale": FieldSpec(PRICING_NON_NUMERIC, note="Thirty-day verification age explanation"),
             "priceUnverified": FieldSpec(PRICING_NON_NUMERIC, note="Unusable verification date explanation"),
             "priceRecentlyVerified": FieldSpec(PRICING_NON_NUMERIC, note="Recent verification age explanation"),
+            "priceFetchedAt": FieldSpec(PRICING_NON_NUMERIC, note="Fetched-unreviewed rate time, not a verification"),
             "PricingPlanCapacityPanel": FieldSpec(PRICING_NON_NUMERIC, note="Independent monetary plan panel"),
             "PricingPlanCapacityEstimate": FieldSpec(PRICING_NON_NUMERIC, note="Registered reset eligibility input"),
             "PricingPlanAnchorResetButton": FieldSpec(PRICING_NON_NUMERIC, note="Explicit window reset action"),
-            "prediction_basis": FieldSpec(PRICING_NON_NUMERIC, note="Explicit fixed-cycle prediction contract"),
-            "formatPlanUsd": FieldSpec(PRICING_NON_NUMERIC, note="Decimal formatting, not a pricing calculator"),
+            "formatUsd": FieldSpec(PRICING_NON_NUMERIC, note="Decimal formatting, not a pricing calculator"),
+            "usd": FieldSpec(PRICING_NON_NUMERIC, note="Module of that formatting"),
             "estimated_total_usd": FieldSpec("money_usd"),
-            "delta_usd": FieldSpec("money_usd"),
-            "last_estimated_total_usd": FieldSpec("money_usd"),
-            "last_estimate_observed_at": FieldSpec(PRICING_NON_NUMERIC, note="Latest valid estimate timestamp"),
             "planDollarCapacity": FieldSpec(PRICING_NON_NUMERIC, note="Registered monetary capacity label"),
+            "planPriceListUnavailable": FieldSpec(PRICING_NON_NUMERIC, note="No amount: no rates could be read"),
+            "planNoPrice": FieldSpec(PRICING_NON_NUMERIC, note="No amount: only models without a rate"),
             "money_usd": FieldSpec(PRICING_NON_NUMERIC, note="Explicit display dimension label"),
+        },
+    ),
+    # What usage over time costs (docs/usage-overview-design.md §5): the amounts stay in these
+    # files, and the charts beside them draw plain numbers without knowing the dimension.
+    PricingFrontendSurface(
+        "dashboard/src/lib/usd.ts",
+        identifiers={
+            "formatUsd": FieldSpec(PRICING_NON_NUMERIC, note="Decimal formatting, not a pricing calculator"),
+            "roundUsd": FieldSpec(PRICING_NON_NUMERIC, note="Short form for a heading or an axis"),
+            "sumUsd": FieldSpec(PRICING_NON_NUMERIC, note="Exact sum of decimal strings, no rates involved"),
+        },
+    ),
+    PricingFrontendSurface(
+        "dashboard/src/api/pricingUsageSeries.ts",
+        identifiers={
+            "PricingUsageSeries": FieldSpec(PRICING_NON_NUMERIC, note="Registered amounts over time"),
+            "PricingUsageSeriesBucket": FieldSpec(PRICING_NON_NUMERIC, note="Registered step of the series"),
+            "PricingUsageSeriesValue": FieldSpec(PRICING_NON_NUMERIC, note="Registered amount of a group in a step"),
+            "PricingUnpricedUsage": FieldSpec(PRICING_NON_NUMERIC, note="Registered model with requests left out"),
+            "PricingFirstCatalog": FieldSpec(PRICING_NON_NUMERIC, note="Registered first catalog of a machine"),
+            "PricingCatalogVersion": FieldSpec(PRICING_NON_NUMERIC, note="Registered host and catalog version"),
+            "amount_usd": FieldSpec("money_usd"),
+            "USD": FieldSpec(PRICING_NON_NUMERIC, note="Currency identity"),
+        },
+        interfaces=(
+            "PricingUsageSeries", "PricingUsageSeriesBucket", "PricingUsageSeriesValue", "PricingUnpricedUsage",
+            "PricingFirstCatalog", "PricingCatalogVersion",
+        ),
+    ),
+    PricingFrontendSurface(
+        "dashboard/src/components/usage-overview/amountMeasure.ts",
+        identifiers={
+            "PricingUsageSeries": FieldSpec(PRICING_NON_NUMERIC, note="Registered amounts over time"),
+            "PricingUsageSeriesBucket": FieldSpec(PRICING_NON_NUMERIC, note="Registered step of the series"),
+            "amount_usd": FieldSpec("money_usd"),
+            "formatUsd": FieldSpec(PRICING_NON_NUMERIC, note="Decimal formatting, not a pricing calculator"),
+            "roundUsd": FieldSpec(PRICING_NON_NUMERIC, note="Short form for a heading or an axis"),
+            "sumUsd": FieldSpec(PRICING_NON_NUMERIC, note="Exact sum of decimal strings, no rates involved"),
+            "usd": FieldSpec(PRICING_NON_NUMERIC, note="Module of those"),
+        },
+    ),
+    PricingFrontendSurface(
+        "dashboard/src/components/usage-overview/AmountNotes.tsx",
+        identifiers={
+            "PricingUsageSeries": FieldSpec(PRICING_NON_NUMERIC, note="Registered amounts over time"),
+            "amount_usd": FieldSpec("money_usd"),
         },
     ),
 )
 
 # Existing translation files retain their old guards; only these exact message
-# properties can carry the explicitly registered account-page vocabulary.
+# properties can carry the explicitly registered vocabulary of the account and overview pages.
 PRICING_I18N_FIELDS: dict[str, dict[str, dict[str, FieldSpec]]] = {
     "dashboard/src/i18n/en.ts": {
-        key: {word: FieldSpec(PRICING_NON_NUMERIC, note="Account page translation word") for word in words}
+        key: {word: FieldSpec(PRICING_NON_NUMERIC, note="Account and overview page wording") for word in words}
         for key, words in {
-            "accountUsage.subtitle": ("quota", "costs"),
             "accountUsage.captured": ("quota",),
-            "accountUsage.captureNotice": ("quota",),
             "accountUsage.noAccounts": ("quota",),
-            "accountUsage.snapshots": ("quota",),
-            "accountUsage.snapshotNotice": ("Quota", "quota"),
-            "accountUsage.bucket": ("Quota",),
-            "accountUsage.importNotice": ("quota", "costs"),
-            "accountUsage.startSnapshot": ("quota",),
-            "accountUsage.endSnapshot": ("quota",),
-            "accountUsage.sampleCost": ("sampleCost", "cost"),
-            "accountUsage.delta": ("Quota",),
             "accountUsage.priceSource": ("priceSource", "Price"),
-            "accountUsage.priceVerificationScope": ("priceVerificationScope",),
+            "accountUsage.priceVerificationScope": ("priceVerificationScope", "price"),
+            "accountUsage.priceCatalogUse": ("priceCatalogUse",),
             "accountUsage.priceReviewNeeded": ("priceReviewNeeded", "prices"),
             "accountUsage.priceStale": ("priceStale", "prices", "price"),
             "accountUsage.priceUnverified": ("priceUnverified", "price"),
             "accountUsage.priceMissing": ("priceMissing",),
             "accountUsage.priceRecentlyVerified": ("priceRecentlyVerified",),
+            "accountUsage.priceFetchedAt": ("priceFetchedAt", "price"),
             "accountUsage.verifiedAt": ("Prices",),
-            "accountUsage.extrapolation": ("quota",),
-            "accountUsage.conditionalNotice": ("quota", "costs"),
-            "accountUsage.conditionalRequirement": ("quota", "costs"),
-            "accountUsage.notBill": ("quota",),
-            "accountUsage.monitorNoCosts": ("monitorNoCosts", "quota", "Costs"),
             "accountUsage.monitorIdleGate": ("quota",),
-            "accountUsage.trendTitle": ("Quota",),
-            "accountUsage.trendNotice": ("quota",),
-            "accountUsage.trendResetFirst": ("quota",),
             "accountUsage.planDollarCapacity": ("planDollarCapacity", "USD"),
             "accountUsage.planUnpricedModels": ("price",),
+            "accountUsage.planPriceListUnavailable": ("planPriceListUnavailable", "Price"),
+            "accountUsage.planNoPrice": ("planNoPrice", "price"),
+            "accountUsage.catalogStatusTitle": ("Price",),
+            "accountUsage.catalogBuiltIn": ("Price",),
+            "accountUsage.catalogFromLiteLLM": ("Price", "price"),
+            "accountUsage.catalogConfigured": ("Price",),
+            "accountUsage.catalogLocalInvalid": ("price",),
+            "accountUsage.catalogLastFailed": ("price",),
+            "accountUsage.catalogAutoUpdate": ("prices",),
+            "accountUsage.catalogStatusUnavailable": ("price",),
+            "accountUsage.catalogErrors": ("price",),
             "externalExec.launchNotice": ("costs",),
+            "usageOverview.amountHint": ("prices",),
+            "usageOverview.leftOutHint": ("price",),
+            "usageOverview.firstCatalog": ("price", "prices"),
+            "usageOverview.firstClaudeCatalog": ("price",),
+            "usageOverview.footnote": ("price",),
         }.items()
     },
     "dashboard/src/i18n/zh.ts": {
         "accountUsage.planDollarCapacity": {
             "planDollarCapacity": FieldSpec(PRICING_NON_NUMERIC, note="Independent monetary plan capacity label"),
         },
-        "accountUsage.sampleCost": {"sampleCost": FieldSpec(PRICING_NON_NUMERIC, note="Sample equivalent label")},
+        "accountUsage.planPriceListUnavailable": {
+            "planPriceListUnavailable": FieldSpec(PRICING_NON_NUMERIC, note="No amount: no rates could be read"),
+        },
+        "accountUsage.planNoPrice": {
+            "planNoPrice": FieldSpec(PRICING_NON_NUMERIC, note="No amount: only models without a rate"),
+        },
         "accountUsage.priceSource": {"priceSource": FieldSpec(PRICING_NON_NUMERIC, note="Price provenance label")},
-        "accountUsage.monitorNoCosts": {
-            "monitorNoCosts": FieldSpec(PRICING_NON_NUMERIC, note="Monitor scope limitation label"),
+        "accountUsage.priceFetchedAt": {
+            "priceFetchedAt": FieldSpec(PRICING_NON_NUMERIC, note="Fetched-unreviewed rate time label"),
         },
     },
 }
-for _language in ("en", "zh"):
-    if _language == "zh":
-        for _message in (
-            "priceVerificationScope", "priceReviewNeeded", "priceStale", "priceUnverified",
-            "priceMissing", "priceRecentlyVerified",
-        ):
-            PRICING_I18N_FIELDS[f"dashboard/src/i18n/{_language}.ts"][f"accountUsage.{_message}"] = {
-                _message: FieldSpec(PRICING_NON_NUMERIC, note="Latest sample price verification message"),
-            }
-    for _message in ("jsonExample", "jsonHelp"):
-        PRICING_I18N_FIELDS[f"dashboard/src/i18n/{_language}.ts"][f"accountUsage.{_message}"] = {
-            name: FieldSpec("token", metric="usage_sum")
-            for name in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens")
-        }
+for _message in (
+    "priceVerificationScope", "priceReviewNeeded", "priceStale", "priceUnverified",
+    "priceMissing", "priceRecentlyVerified", "priceCatalogUse",
+):
+    PRICING_I18N_FIELDS["dashboard/src/i18n/zh.ts"][f"accountUsage.{_message}"] = {
+        _message: FieldSpec(PRICING_NON_NUMERIC, note="Applied rate verification message"),
+    }
 
 
 @dataclass(frozen=True)
@@ -542,6 +652,10 @@ class PySurface:
       区分**（列可为 None）。
     * ``aggregate``：跨行聚合面。数值必与分母、未归因同层返回，否则就是"局部冒充
       全貌"（§2.5 / §4.4 红线）。
+    * ``series``：按时间聚合的序列面。一天里"多少次派工测到了多少次"没有意义，
+      全不全改由每一步的状态和各宿主的计量起点来说：携带数值的模型必须有
+      ``SERIES_STEP_FIELD``，再往外的响应必须有 ``SERIES_ANSWER_FIELD``，四层与 row
+      面一样必须可空。
     """
 
     model: str
@@ -587,6 +701,8 @@ PY_SURFACES: tuple[PySurface, ...] = (
         kind="row",
         fields={
             "trust_score": FieldSpec(NON_USAGE, note="信任分 0~1，agent 治理域，与用量无关"),
+            "codex_host_pid": FieldSpec(NON_USAGE, note="承载 Codex 线程的进程号，用于判定会话在场"),
+            "codex_host_started_at": FieldSpec(NON_USAGE, note="进程创建时刻，用于识别进程号复用"),
             "ctx_tokens": FieldSpec("token", metric="ctx_watermark"),
             "ctx_window": FieldSpec("token", metric="ctx_watermark"),
             "ctx_pct": FieldSpec("percent", metric="ctx_watermark"),
@@ -634,6 +750,15 @@ PY_SURFACES: tuple[PySurface, ...] = (
         },
     ),
     PySurface(
+        model="DashboardAgent",
+        kind="row",
+        fields={
+            "ctx_tokens": FieldSpec("token", metric="ctx_watermark"),
+            "ctx_window": FieldSpec("token", metric="ctx_watermark"),
+            "ctx_pct": FieldSpec("percent", metric="ctx_watermark"),
+        },
+    ),
+    PySurface(
         model="PlanUsageSnapshot",
         kind="row",
         fields={
@@ -644,26 +769,17 @@ PY_SURFACES: tuple[PySurface, ...] = (
         },
     ),
     PySurface(
-        model="PlanCapacityEstimate",
-        kind="row",
-        fields={
-            "window_duration_ms": FieldSpec("duration_ms"),
-            "used_percent": FieldSpec("percent"),
-            "estimated_total_tokens": FieldSpec(
-                "token", metric="native_activity", note="Conditional capacity estimate from one paired interval",
-            ),
-            "delta_tokens": FieldSpec(
-                "token", metric="native_activity", note="Measured counter delta for that interval",
-            ),
-            "delta_used_percent": FieldSpec("percent"),
-        },
-    ),
-    PySurface(
         model="CodexUsageTokens",
         kind="row",
         fields={name: FieldSpec("token", metric="native_activity", note="Raw native counter, not additive billing")
                 for name in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
                              "output_tokens", "reasoning_output_tokens", "total_tokens")},
+    ),
+    PySurface(
+        model="CodexUsagePendingResponse",
+        kind="row",
+        fields={name: FieldSpec("token", metric="native_activity", note="Matches a count to its response, never summed")
+                for name in ("input_tokens", "output_tokens")},
     ),
     PySurface(
         model="CodexUsageObservation",
@@ -738,6 +854,32 @@ PY_SURFACES: tuple[PySurface, ...] = (
             "requests": FieldSpec("count", note="Billed replies in the bucket, each request id once"),
         },
     ),
+    PySurface(
+        # Usage over time (docs/usage-overview-design.md §5): the ledger's rows summed per
+        # local day or hour and group. How complete a step is travels as its state.
+        model="UsageSeriesValue",
+        kind="series",
+        fields={
+            "input_tokens": FieldSpec("token", metric="usage_sum"),
+            "output_tokens": FieldSpec("token", metric="usage_sum"),
+            "cache_creation_tokens": FieldSpec("token", metric="usage_sum"),
+            "cache_read_tokens": FieldSpec("token", metric="usage_sum"),
+            "requests": FieldSpec("count", note="Billed replies of the group in the step"),
+        },
+    ),
+    PySurface(model="UsageSeriesMember", kind="row", fields={
+        "requests": FieldSpec("count", note="Billed replies over the series of a group folded into the rest"),
+    }),
+    PySurface(model="UsageSeriesGroup", kind="row", fields={
+        "color": FieldSpec(NON_USAGE, note="Place in the palette, 1 to 7"),
+    }),
+    PySurface(model="UsageSeriesBucket", kind="row", fields={
+        "unmeasured": FieldSpec("count", note="Sessions and dispatches open in the step and not metered, by host"),
+    }),
+    PySurface(model="UsageSeries", kind="row", fields={
+        "span": FieldSpec(NON_USAGE, note="How many steps were asked for"),
+        "utc_offset_minutes": FieldSpec(NON_USAGE, note="The service's clock, for a reader in another zone"),
+    }),
     PySurface(model="ExternalExecReceipt", kind="row", fields={}),
     PySurface(model="ExternalExecFinish", kind="row", fields={
         "exit_code": FieldSpec(NON_USAGE, note="Native process exit status, not consumed resources"),
@@ -818,8 +960,8 @@ NON_NUMERIC_OBSERVATION_COLUMNS: dict[str, str] = {
 FRONTEND_SURFACES: tuple[str, ...] = (
     "dashboard/src/api/externalExecs.ts",
     "dashboard/src/components/usage/ExternalExecPanel.tsx",
-    "dashboard/src/api/planUsage.ts",
     "dashboard/src/api/projects.ts",
+    "dashboard/src/api/teamOverview.ts",
     # 阶段 5：/usage 页的取数层与四个呈现组件。四层用量只出现在这几个文件里，
     # 且每一处都与分母同屏（I13 的前端臂逐文件核对）。
     "dashboard/src/api/usage.ts",
@@ -828,7 +970,6 @@ FRONTEND_SURFACES: tuple[str, ...] = (
     "dashboard/src/components/usage/AttributionCard.tsx",
     "dashboard/src/components/usage/AttributionDrill.tsx",
     "dashboard/src/components/usage/SingleProbeCard.tsx",
-    "dashboard/src/components/usage/PlanCapacityPanel.tsx",
     "dashboard/src/i18n/en.ts",
     "dashboard/src/i18n/zh.ts",
     # AgentLivePage and ProjectDetailPage hand a whole row to ContextWatermarkBar
@@ -840,6 +981,12 @@ FRONTEND_SURFACES: tuple[str, ...] = (
     "dashboard/src/components/execution/LaneLedgerTable.tsx",
     "dashboard/src/components/execution/LaneTimeline.tsx",
     "dashboard/src/components/execution/laneFormat.ts",
+    # Usage over time: one layer at a time, the four side by side in the tips. Since
+    # when each host is metered stands above the charts; each step carries its state.
+    "dashboard/src/api/usageSeries.ts",
+    "dashboard/src/components/usage-overview/SummaryTiles.tsx",
+    "dashboard/src/components/usage-overview/UsageOverview.tsx",
+    "dashboard/src/components/usage-overview/measures.ts",
     # The active team card, split out of ProjectDetailPage: the context watermark bar.
     "dashboard/src/components/projects/ActiveTeamCard.tsx",
     "dashboard/src/pages/WorkflowsPage.tsx",
@@ -875,10 +1022,10 @@ FRONTEND_IDENTIFIERS: dict[str, str] = {
     "tokens_measured": "token",
     "leader_output_tokens": "token",
     "subagent_output_tokens": "token",
+    # Usage over time: the label of the measure that shows one token layer.
+    "measureTokens": "token",
+    "tokensMeasure": "token",
     # Native activity capacity is a separate metric, not a request usage sum.
-    "estimated_total_tokens": "token",
-    "delta_tokens": "token",
-    "formatPlanTokens": "token",
     # 展示文案里的量纲词本身。i18n 文件是呈现面，"token"这个词出现在给人看的
     # 句子里时，它指的就是 token 量纲 —— 登记它，第五类量纲词表才拦得住
     # "折算成金额/工时"那类改写（那种改写恰恰会先出现在文案里）。
@@ -902,6 +1049,10 @@ COVERAGE_MARKERS: tuple[str, ...] = (
 # aggregate 面必须同层具备的两样东西：分母，以及未归因的分类计数（§2.5 的
 # TokenAttribution 结构）。少任何一样，数值就能脱离分母被单独渲染。
 AGGREGATE_REQUIRED_FIELDS: tuple[str, ...] = ("dispatches_total", "unattributed_reasons")
+
+# series 面的两样：每一步说自己是测到了、只测到一部分、还是没测到；响应说每个宿主从哪天起有数。
+SERIES_STEP_FIELD = "state"
+SERIES_ANSWER_FIELD = "coverage"
 
 # 阶段 5 已把口径徽标铺满：WorkflowsPage 的三处 ctx_last、ContextWatermarkBar 的
 # ctx_watermark（AgentLive / ProjectDetail 两页共用）、/usage 页各处的

@@ -7,7 +7,7 @@ Response data fields reuse Pydantic models from types.py.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -342,21 +342,50 @@ class MeetingConcludeBody(BaseModel):
 class ChannelMessageCreate(BaseModel):
     """Send channel message request."""
 
-    sender: SingleLineText
+    sender: SingleLineText = "agent"
     content: LongText
     # 裸名与 "@名" 都是合法书写，未读判定两种都认（见 types.ChannelMessage 的说明）
     mentions: list[SingleLineText] = Field(default_factory=list)  # e.g. ["agent-name"] / ["@agent-name"]
     metadata: dict[str, Any] = Field(default_factory=dict)
-    # 归属项目。channel 形如 "project:<id>" 时可省略（由路由从频道名解析）；其余频道
-    # 必须显式给出，否则路由 400 拒收——留空的消息按项目查询时谁都看不到，这是比报错
-    # 糟糕得多的失败形态。
+    # 点名必须有项目，project:<id> 可直接推断。不带点名的广播可以省略。
     project_id: str | None = None
+
+
+class UnheldMention(BaseModel):
+    """A mention of a stored message that no present session answers to right now."""
+
+    mention: str
+    kind: Literal["name"]
+    status: Literal["holder_absent", "holder_unknown", "unverified"]
+    explain: str
+
+
+class SkippedWake(BaseModel):
+    """A mention skipped before any transport call, without local paths or payloads."""
+
+    mention: str
+    reason: str
+
+
+class ChannelSendResponse(APIResponse[T], Generic[T]):
+    """A stored channel message, plus the mentions nobody present answers to.
+
+    ``unheld`` is about the addresses, not about delivery: the message is stored
+    and read the same way whatever it says. Remote names can be unverified on a sync node.
+    """
+
+    unheld: list[UnheldMention] = Field(default_factory=list)
+    wake_skipped: list[SkippedWake] = Field(default_factory=list)
+    wake_pending: bool = False  # some decisions still outstanding when the receipt was sent
+    wake_lookup: dict[str, str] | None = None
+    wake_note: str = ""
+    codex_wakes: dict | None = None
 
 
 class ChannelCursorAdvance(BaseModel):
     """推进某个读者在某频道的已读水位。"""
 
-    reader: str
+    reader: str = ""
     project_id: str
     # 取"本次实际读到的最后一条消息的 created_at"。服务端刻意不取 now：分页只拿了前
     # N 条时按 now 推进会静默跳过未返回的那些，用户再也不会被提示。

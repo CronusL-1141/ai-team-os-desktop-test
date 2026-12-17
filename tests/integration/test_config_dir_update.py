@@ -55,27 +55,18 @@ def machine(tmp_path):
 
 
 def _v1152_install(machine: Machine) -> Path:
-    """What install.py of v1.15.2 left: copies in the default folder, absolute commands, no owner record."""
+    """Run the release's hook registration in the isolated HOME."""
     config = machine.home / ".claude"
-    chain = config / "hooks" / "ai-team-os"
-    chain.mkdir(parents=True)
-    installer = _installer()
-    for name in installer.HOOK_SCRIPTS + installer.HOOK_SUPPORT_MODULES:
-        shutil.copy2(ROOT / "plugin" / "hooks" / name, chain / name)
-    hooks: dict = {}
-    for event, matcher, entries in installer.HOOK_SURFACE:
-        group = {"matcher": matcher, "hooks": []} if matcher else {"hooks": []}
-        for script, arg, timeout in entries:
-            command = f'"{sys.executable}" "{chain}/{script}"' + (f" {arg}" if arg else "")
-            group["hooks"].append({"type": "command", "command": command, "timeout": timeout})
-        hooks.setdefault(event, []).append(group)
-    (config / "settings.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
-    return chain
+    code = ("import runpy, sys; from pathlib import Path; root = Path(sys.argv[1]); "
+            "runpy.run_path(str(root / 'install.py'))['register_hooks'](root)")
+    result = machine.migrate("-c", code, str(machine.checkout))
+    assert result.returncode == 0, result.stdout + result.stderr
+    return config / "hooks" / "ai-team-os"
 
 
 def _update(machine: Machine, *args: str) -> subprocess.CompletedProcess[str]:
     """The user's update: install.py --update, run from the checkout as a separate process."""
-    return subprocess.run([sys.executable, str(ROOT / "install.py"), "--update", "--offline", *args],
+    return subprocess.run([sys.executable, str(machine.checkout / "install.py"), "--update", "--offline", *args],
                           text=True, capture_output=True, env=machine.env, cwd=machine.tmp, timeout=300)
 
 
@@ -90,7 +81,7 @@ def _assert_surface_installed(machine: Machine) -> None:
     assert len(commands) == sum(len(entries) for _e, _m, entries in _installer().HOOK_SURFACE)
     assert all(SHELL_DIR in command for command in commands), "absolute commands rewritten to the variable form"
     owner = json.loads((machine.home / ".claude" / "hooks" / "ai-team-os" / ".chain-owner.json").read_text())
-    assert (owner["installed_by"], owner["baseline"]) == ("source", str(ROOT))
+    assert (owner["installed_by"], owner["baseline"]) == ("source", str(machine.checkout))
     servers = json.loads((machine.home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]
     assert "ai-team-os" in servers
 
@@ -103,6 +94,7 @@ def test_t7_update_from_v1152_moves_the_data_and_rewires_the_chain(machine):
     """T7: the data leaves the config folder during the update; the old place keeps working as a link."""
     legacy, ids, user_version = _legacy_machine(machine, 3)
     chain = _v1152_install(machine)
+    machine.upgrade_source()
     old_api = machine.process
 
     result = _update(machine)
@@ -133,13 +125,16 @@ def test_t8_update_with_the_database_held_open_keeps_the_data_and_says_why(machi
     """T8 through the installer: db_in_use, nothing moved, the update finishes, the notice gives the reason."""
     legacy, ids, _ = _legacy_machine(machine, 3)
     chain = _v1152_install(machine)
+    machine.upgrade_source()
+    old_api = machine.process
     holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(legacy / "aiteam.db"), ids[0]],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "ready"
         result = _update(machine)
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "(db_in_use)" in result.stdout and str(holder.pid) in result.stdout
+        assert "(db_in_use)" in result.stdout and str(holder.pid) in result.stdout, result.stdout + result.stderr
+        assert "已恢复并完成核对" in result.stdout, result.stdout + result.stderr
 
         canonical = machine.home / ".aiteam"
         assert not os.path.lexists(canonical)
@@ -148,6 +143,8 @@ def test_t8_update_with_the_database_held_open_keeps_the_data_and_says_why(machi
         assert not (legacy / "MOVED-TO").exists() and not (legacy / "MIGRATING").exists()
         health = machine.wait_healthy()  # restored on the old place by the migration
         assert (health["data_dir"], health["data_dir_mode"]) == (str(legacy), "legacy")
+        assert old_api.wait(timeout=30) is not None and health["pid"] != old_api.pid
+        assert health["db_path"] == str(legacy / "aiteam.db")
         assert machine.task_count() == 3
         _assert_surface_installed(machine)
         migration = _records(legacy)[-1]["migration"]
@@ -207,3 +204,37 @@ def test_a_plugin_really_removed_is_still_reported_as_an_orphan(machine):
     (config / "settings.json").write_text(json.dumps(settings))
     line, note = _text(machine.session_start(chain))
     assert E06 in line and "uninstall_main_chain.py" in note
+
+
+def test_busy_default_update_defers_the_move_before_stopping_the_service(machine):
+    """Moving a legacy home must not stop the busy API before the update's final idle check."""
+    legacy, _, _ = _legacy_machine(machine, 1)
+    seed = machine.migrate("-c", """
+import asyncio
+from aiteam.storage.repository import StorageRepository
+
+async def main():
+    repo = StorageRepository()
+    team = await repo.create_team("busy", "coordinate", config={"kind": "session"})
+    member = await repo.create_agent(team.id, "Busy", "leader")
+    await repo.update_agent(member.id, status="busy", current_task="T-active")
+    print(member.id)
+
+asyncio.run(main())
+""")
+    assert seed.returncode == 0, seed.stderr
+    member = seed.stdout.strip().splitlines()[-1]
+    old_api = machine.process
+    machine.upgrade_source()
+    machine.env.pop("AITEAM_API_URL", None)
+    result = _update(machine)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert old_api.poll() is None, result.stdout
+    assert not legacy.is_symlink() and not (machine.home / ".aiteam" / "aiteam.db").exists()
+    assert machine.client.get("/api/health").json()["version"] == "1.15.2"
+    with sqlite3.connect(f"file:{legacy / 'aiteam.db'}?mode=ro", uri=True) as db:
+        assert db.execute("SELECT status, current_task FROM agents WHERE id=?", (member,)).fetchone() == (
+            "busy", "T-active",
+        )
+    db.close()
+    assert "1 个会话在工作" in result.stdout and "重开会话" in result.stdout

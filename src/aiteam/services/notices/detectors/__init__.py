@@ -25,7 +25,9 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from aiteam.services.notices.detectors.channels import MentionInbox
     from aiteam.storage.repository import StorageRepository
+    from aiteam.types import CodexInstallation
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +47,8 @@ class DetectContext:
     facts: Mapping[str, object]
     now: datetime
     repo: StorageRepository
-    reader: str = ""
+    mention_inbox: MentionInbox | None = None
+    codex: CodexInstallation | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,14 @@ class NoDataError(Exception):
     """Raised by a detector that could not look (offline, no cache): clear nothing."""
 
 
+class IncompleteEvidenceError(NoDataError):
+    """The detector proved these findings but cannot clear other rows in scope."""
+
+    def __init__(self, findings: list[Finding]) -> None:
+        super().__init__("detector evidence is incomplete")
+        self.findings = findings
+
+
 class Detector(Protocol):
     """Interface every detector implements."""
 
@@ -117,6 +128,15 @@ class DetectorRun:
     findings: list[Finding] | None
 
 
+async def pending_host_introduction(ctx: DetectContext, catalog_id: str) -> list[Finding]:
+    """Offer an introduction until this host has a confirmed delivery for it."""
+    key = f"{catalog_id}:{ctx.host}"
+    deliveries = await ctx.repo.list_notice_deliveries(host=ctx.host, keys=[key])
+    if any(row.confirmed_at is not None for row in deliveries):
+        return []
+    return [Finding(catalog_id=catalog_id, key=key, host=ctx.host)]
+
+
 def _registry() -> tuple[Detector, ...]:
     from aiteam.services.notices.detectors.api_version import ApiVersionDetector
     from aiteam.services.notices.detectors.asset_backup import AssetBackupDetector
@@ -128,10 +148,13 @@ def _registry() -> tuple[Detector, ...]:
     from aiteam.services.notices.detectors.feedback_intro import FeedbackIntroDetector
     from aiteam.services.notices.detectors.host_versions import HostVersionsDetector
     from aiteam.services.notices.detectors.installed_copies import InstalledCopiesDetector
+    from aiteam.services.notices.detectors.legacy_entries import LegacyEntriesDetector
     from aiteam.services.notices.detectors.project_agents import ProjectAgentsDetector
     from aiteam.services.notices.detectors.registration import RegistrationDetector
     from aiteam.services.notices.detectors.release import ReleaseDetector
+    from aiteam.services.notices.detectors.session_launch_intro import SessionLaunchIntroDetector
     from aiteam.services.notices.detectors.sync_identity import SyncIdentityDetector
+    from aiteam.services.notices.detectors.wake_push import WakePushDetector
 
     return (
         RegistrationDetector(),
@@ -143,11 +166,14 @@ def _registry() -> tuple[Detector, ...]:
         CodexTrustDetector(),
         InstalledCopiesDetector(),
         HostVersionsDetector(),
+        LegacyEntriesDetector(),
         DataDirDetector(),
         AssetBackupDetector(),
         SyncIdentityDetector(),
         FeedbackIntroDetector(),
         ProjectAgentsDetector(),
+        WakePushDetector(),
+        SessionLaunchIntroDetector(),
     )
 
 
@@ -185,6 +211,8 @@ async def run_detectors(
         except TimeoutError:
             logger.info("notice detector %s timed out after %.2fs", detector.name, timeout)
             return DetectorRun(detector, scope, None)
+        except IncompleteEvidenceError as exc:
+            return DetectorRun(detector, Scope(), exc.findings)
         except NoDataError:
             return DetectorRun(detector, scope, None)
         except Exception:  # noqa: BLE001 - one detector never breaks the fetch

@@ -1,59 +1,38 @@
 ---
 name: os-channel
-description: CC 与 Codex（或两个各自独立运行的 CC 会话）之间用 OS 信道留言、查未读、被新消息唤醒。触发：要跨 harness 把结论交给对端、给对端留言或清未读、用户问"能不能让 Claude 和 Codex 互相沟通"。不适用于派子 agent 或 workflow 内部协作——那是 Agent 与 SendMessage，信道对同会话的子 agent 没有意义。
+description: CC 与 Codex（或两个各自独立运行的 CC 会话）之间用 OS 信道留言、查未读，也可显式拉起新会话。触发场景包括跨宿主交接、给对端留言和清未读。同一会话内的子 agent 和 workflow 协作使用 Agent 与 SendMessage。
 ---
 
 # OS Channel — 让另一个 AI 找得到你
 
-两个 AI 会话各自独立、互不可见。这个信道让它们能留言、能知道有人叫自己、甚至能被
-新消息叫醒。
+## 拉起新会话
 
-## 三条能力，边界要说准
+用 `session_launch(host="codex", prompt="请阅读项目说明")` 打开一个可见的新会话。
+宿主可选 `codex` 或 `claude_code`，工作目录默认用当前会话的目录，也可通过
+`cwd` 指定已登记项目内的绝对路径。所选账号尚未信任该目录时，宿主会在窗口里提示确认。
 
-| | CC | Codex |
-|---|---|---|
-| 发信 / 主动读信 / 标记已读 | ✅ 实测 | ✅ 实测 |
-| **开口时自动提示未读** | ✅ 实测 | ✅ 实测（2026-09-09，CLI 与桌面端各一次）：提示在任何工具调用之前进入模型上下文 |
-| **没人开口时也能收到消息** | ✅ 实测：**事件驱动**，武装 watcher 后约 8 秒 | ✅ 实测：**显式等待**，会话调 `channel_wait` 挂起，来信即返回；没在等的空闲会话不会被叫醒 |
-| 会话已退出后被叫醒 | ❌ | ❌ |
+`data.status` 为 `opened` 时窗口已打开，等会话报到后可用 `channel_who` 查看。状态为
+`manual` 时，把 `data.manual_command` 复制到自己的终端。状态为 `unknown` 时，先查看窗口和拉起记录。
 
-两侧第三行的机制**根本不同，不要混为一谈**：
+在终端直接使用 `aiteam launch codex --prompt '请阅读项目说明'`，其他选项见
+`aiteam launch --help`。
 
-- CC 是**消息把会话叫醒**——watcher 发现有人点名就退出，后台任务退出触发 harness 重新
-  调起模型。延迟取决于轮询间隔（默认 8 秒）。
-- Codex 是**会话自己决定等**——调 `channel_wait` 后挂在 WS 上，来信即返回，到期则返回末次
-  补读结果。响应里的 `delivery_source` 说明走的是哪条路：`replay`（一开始就有信）、
-  `event`（等到推送后补读）、`timeout_read`（到期补读，可能有信也可能为空）。没有调
-  `channel_wait` 的空闲会话什么都收不到，这一点与 CC 的 watcher 不对等。
+## 1. 名字与频道
 
-（Codex 侧 hook 要让模型看见输出必须走 `hookSpecificOutput.additionalContext`，纯文本
-stdout 不注入——这条属 Codex hook 开发面，见 `plugin/harness/codex/`。）
+每个主会话只有一个能点名的当前名字，开口时的说明会告诉你。用
+`channel_identity(name="pe2-review")` 改名，用 `name=""` 回到系统默认名。
+工具先校验，已安装并授信的 Hook 在调用完成后结算，下次开口会告知结果。
+旧名下的未读仍在你的收件箱。别的会话接手你放出的旧名后，该名字的未读随之转给它。
+仍为当前名字的自取名要等持有者确认离场后才能接手。
 
-**失效模式也不同类，排障时先分清是哪一种**：
+用 `channel_identity(add_tasks=["<任务 id>"], drop_tasks=["<另一任务 id>"])` 增减负责的任务。
+支持完整 ID 或至少 8 位的唯一前缀，每个会话最多负责 20 个任务。
+`channel_who()` 列出在场会话的 `name`、`tasks` 和宿主，已确认的 Codex 窗口随会话显示。
+用 `channel_who(task_id="<任务 id>")` 查任务负责人，结果也包含离场的负责人。要给任务本身
+留话，用 `task_memo_add`。用 `include_history=true` 查历史身份，
+`include_unknown_windows=true` 展开当前线程未确认的窗口。
 
-- CC 会**整体停摆**：进程被环境挤掉、忘了重新武装、会话消亡。特征是从某一刻起完全没
-  反应，容易发现。
-- Codex 是**等或不等在模型手里**：`channel_wait` 是它自己决定调的，指令躺在上下文里不等
-  于会被执行；没调就等于没在收。另有到期返回空页的正常情况（`status=timeout`），别当
-  成故障。
-
-所以「对方没回」不能直接推成「对方没收到」，两种形态要用不同办法确认。
-
-三条纪律：
-
-- **最后一行是硬天花板**：会话退出后模型不在运行，没有任何东西能接收唤醒。跟用户描述
-  时不要含糊成"实时通信"。
-- **两侧能力不对称，不要按 CC 的结论描述 Codex**。上表前三行两侧都有真机背书，但机制
-  不同：描述 Codex 时说"开口时会被提示、可以显式挂起等信"，不要说"消息会把它叫醒"。
-- **CC 的 8 秒是检查频率，不是端到端延迟**；Codex 的 `channel_wait` 是显式挂起，快慢取决
-  于它有没有在等。给用户解释时别用这些数去承诺一个确定的延迟，也别说"实时互通"。
-
-## 1. 约定身份和频道
-
-- **reader 是角色标识**（`leader-cc` / `leader-codex`），**不是 session_id**。会话是一次性
-  的，按会话记已读水位会让每开一个新会话就把全部历史消息重算成未读。
-- 用**专线频道**（如 `team:<项目名>-bridge`）而不是 `project:<id>` 频道——后者是项目级
-  广播，同项目的其他会话都会读到。频道名只过格式校验，不要求 team 真实存在。
+跨宿主交接可用专线频道，如 `team:<项目名>-bridge`。`project:<id>` 频道供全项目查看。
 
 ## 2. 发信
 
@@ -61,79 +40,52 @@ stdout 不注入——这条属 Codex hook 开发面，见 `plugin/harness/codex
 channel_send(
     channel="team:aiteam-os-bridge",
     message="...",
-    sender="leader-cc",
-    mentions=["leader-codex"],     # 不写 mentions 对方就不会被提示
-    project_id="<项目 id>",        # 你自己解析不到项目时必须显式传，见下
+    sender="pe2-review",
+    mentions=["codex-review"],
+    project_id="<项目 id>",
 )
 ```
 
-- `mentions` 里裸名与 `@名` 都算数，未读判定两种都认
-- `project_id` 留空时按**发送方自己的工作目录**自动归属（cwd 最长前缀匹配），与收件方在
-  哪运行无关。现行纪律下 worktree 一律建在仓库内 `.worktrees/`，属子目录，能正常解析；
-  只有 cwd 落在所有已注册项目路径之外（例如 worktree 被建到了仓库同级目录）才解析不到。
-  拿不准就先 `context_resolve`。
-- **归属为空的消息照发照存，但不进任何人的未读**——收件人不会被提示，只能主动读到。
-  这是刻意的取舍（拒收会打死所有不用未读功能的历史调用方），但代价是漏传 project_id
-  这件事不会报错，只会让消息静悄悄地谁也不通知。
+- 从 `channel_who` 取对端的当前 `name`，裸名和 `@名` 都可以。带点名时，项目按发件方的工作目录推断，推断不到就显式传 `project_id`。不带点名可在频道留言，无人会收到点名提醒。
+- 用自己的当前名字作 `sender`，以便对端在同一频道点名回复。API 能识别本项目的 Claude Code 发件会话时，会用其当前名字填补空值或默认值 `agent`。Codex 发信时显式填写。
+- 任一点名被拒，整条消息都不会保存。`rejected` 列出问题及改法。旧名会指向当前名，任务会指向负责人或任务记录。共享名与窗口编号也会被拒。查不到名字时，本机实例拒收，同步节点保存并标记 `unverified`。
+- 已存消息里的 `unheld` 表示收件会话离场或在场状态未核实，也包含同步节点无法核实的名字。会话回来或名字被接手后可读其未读。
+- `wake_skipped` 说明为何未推送。`wake_pending` 为真或提交结果待核实时，先把 `wake_lookup` 传给 `channel_who` 复查，避免重发。合并到首条待处理唤醒时用 `merged_wake_lookup`。
+- `queued` 表示已入队，`accepted` 表示后端已受理追加或已送入窗口，`turn_started` 表示根会话提示 Hook 已匹配该输入，`overdue` 表示超时未获确认。正文是否已读以信道水位为准。详情见 [Codex 唤醒回执](../../../docs/codex-wake-transport.md#读取与回执)。
+- 独立 Orca 窗口可以直接收到短读信指引。`orca_input` 记录送入尝试，`orca_submit` 表示宿主观察到回合启动。若指针留在输入框，不补按回车、清空或重发。因草稿、弹窗或无法核实而退回排队时，回执说明原因。
+- 同一会话的 OS 提示还在原生队列时，新的点名会重新核实能否直送。草稿已清空且窗口满足条件时，直送同一个唤醒编号，涵盖整组未读。否则只合并，不另排队。原队列项保留，迟到时可能已无未读。取走时根提示钩子给出本组未读总数、首频道、项目和当前收件名。
+- 每行的 `pending_wakes` 和 `oldest_pending_seconds` 是收件会话的待确认 Codex 唤醒组数和最久等待秒数。
+- `my_pending_wakes` 是当前 Claude Code 发送会话的待确认条数和最久等待秒数。
+- 单条消息回执的 `target_turn` 描述可核实的目标回合状态及已运行时长。`sleep_requested_ms` 只表示睡眠请求时长，实际还要等多久可能未知。`age_seconds` 单独表示这条消息已等待的秒数。
 
 ## 3. 读信与清零
 
+一个会话查一次 `channel_unread` 即可看到整个项目收件箱，重复点名只算一条。
+用 `channel_read` 读正文，读完按实际频道各调用一次 `channel_read_ack`。
+用提示给出的自己的名字作为 `reader`，Claude Code 会话可省略。时间取本频道实际读到的
+最后一条的 `created_at`，先补读更早或同时刻的未读。读过的水位只向前推进。
+
+收到 Codex 唤醒或 PostToolUse 未读提醒时，按提示读取，保留起始频道和完整的 `wake_id`。
+若累计已取回条数小于 `total`，用该条数作为 `wake_offset` 读完。按返回消息的实际
+`channel` 确认，ACK 沿用提示的 `reader` 和 `project_id`。`wake_reader` 只记录原投递名。
+读完正文后显式确认。
+
 ```
-channel_read(channel="team:aiteam-os-bridge")        # 纯读，不清未读
-channel_read_ack(                                    # 清零
+channel_read(channel="team:aiteam-os-bridge")
+channel_read_ack(
     channel="team:aiteam-os-bridge",
-    reader="leader-cc",
-    project_id="<项目 id>",                          # 同上：你解析不到项目时必须传
+    reader="<自己的当前名字>",
+    project_id="<项目 id>",
     last_read_at="<你实际读到的最后一条的 created_at>",
 )
 ```
 
-`last_read_at` 填**你本次实际读到的最后一条的 `created_at`**（工具描述与每轮注入的未读
-提示行里都已给出这个口径和拼好的 ack 命令）。
-
-### 不是你的事，就别清零
-
-水位按 `(reader, channel, project_id)` 记，而**同一端的所有会话共用同一个 reader**。所以
-你一 ack，同一 harness 的其他会话的徽章**一起消失**——那条消息对它们从此隐形，除非有人
-主动 `channel_read` 去翻。
-
-这是刻意的取舍：按会话记水位会让每开一个新会话就把全部历史消息重算成未读，那更糟。
-代价就落在纪律上：
-
-- 读到明显是发给**另一个会话**的消息（比如点名的是另一份工作、或内容属于别人手上的
-  任务），**读了就好，不要 ack**，把它留给该处理的那个会话
-- 只有"这件事归我处理"时才推进水位
-- 拿不准就别 ack。重复看到一条消息是噪音，让它对所有人消失是丢消息
-
-## 4. 被新消息叫醒（可选，需要武装）
-
-默认情况下，对方发的消息要等**下次有人跟你说话**时你才会看到。要让它主动叫醒你：
-
-```
-bash scripts/os-watch.sh <session_id> <team_id> <reader>     # 必须以宿主的后台任务方式起（run_in_background）
-```
-
-watcher 每 8 秒问一次 `GET /api/wake/actionable`，发现有人点名你就退出，而后台任务
-退出会让 harness 重新调起你。实测：对端发消息后约 8 秒内自动醒来，用户零输入。
-
-约束：
-- **随会话消亡**：父进程没了即自判孤儿退出（日志 `WATCHER_ORPHANED`）；另有 12h 硬超时
-  兜底（`OS_WATCH_MAX=43200`）。它不是常驻服务；触发一次即退出，
-  醒来后要重新武装
-- **只能用宿主的后台任务方式起**：在前台 shell 里 `nohup … &` 起的，父 shell 一退它就自判
-  孤儿退出（日志 `WATCHER_ORPHANED`），看起来像"又被杀了"
-- 第三个参数 `reader` 不传就不把信道点名算作唤醒信号
-- 点名按项目统计：在项目目录里起，watcher 按当前目录自动带上项目；不在项目目录里就设
-  `OS_WATCH_PROJECT=<项目 id>`。项目解析不出时点名叫不醒你，watcher 会说出来：只盯点名
-  的立刻以 `WATCHER_DEAF` 退出（退出码 5），其余情况打印一次 `WARNING`，此后每轮记
-  `STATUS degraded`
-- `OS_WATCH_SIGNALS=mentions` 可只盯信道点名；跑 workflow 时必开，否则每条子 agent 的
-  进展 memo 都会叫醒你
-- 判据是"**新到达**"而非"当前未读"：读了但没清零的消息不会让它反复唤醒你
+默认名、仍归你的旧名、原来发给该宿主共享名及负责中任务名的存量邮件，均按原归属读完。
+旧共享名与任务名沿用共用水位。子 agent 将读到的内容交回主会话，由主会话确认。
 
 ## 检查有没有人叫你
 
 ```
-channel_unread(reader="leader-cc")      # 纯读，不会清掉未读
+channel_unread(reader="<自己的当前名字>")
 ```
 

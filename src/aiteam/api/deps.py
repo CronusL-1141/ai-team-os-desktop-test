@@ -15,11 +15,17 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from aiteam import ids as row_ids
+from aiteam.api import launch_arrivals, settings_file
 from aiteam.api.event_bus import EventBus
+from aiteam.api.exit_writes import write_or_abandon
 from aiteam.api.hook_translator import BACKGROUND_DRAIN_TIMEOUT_SECONDS, HookTranslator
+from aiteam.api.session_launch import files as launch_files
+from aiteam.api.session_launch import settings as launch_settings
+from aiteam.api.session_launch.service import drain as drain_launches
 from aiteam.api.state_reaper import StateReaper
+from aiteam.api.wake_push import entry as wake_entry
+from aiteam.api.wake_push import switches as wake_switches
 from aiteam.assets.service import AssetBackup, project_roots
-from aiteam.clock import utc_now
 from aiteam.feedback.auth import AppAuth, default_store
 from aiteam.feedback.service import FeedbackService
 from aiteam.loop.task_wall_engine import TaskWallEngine
@@ -42,7 +48,7 @@ from aiteam.sync.node import (
     register,
     registered_node,
 )
-from aiteam.types import AgentStatus, GovernanceScope, NodeMode, NodeRole, NodeStatus, SyncFace
+from aiteam.types import NodeMode, NodeRole, NodeStatus, SyncFace
 
 logger = logging.getLogger(__name__)
 
@@ -642,87 +648,6 @@ async def _backfill_alert_max_new_per_scan(repo: StorageRepository) -> None:
         logger.warning("_backfill_alert_max_new_per_scan failed (non-fatal): %s", exc)
 
 
-async def _startup_reconciliation(repo: StorageRepository, scope: GovernanceScope = GovernanceScope()) -> None:
-    """Startup reconciliation — reset lingering BUSY agents on API restart.
-
-    Resets stale *state* only. ``session_id`` is **identity** and is never touched
-    here: which session a row belongs to does not change because the API process
-    restarted.
-
-    The old code cleared it, on the stated rationale that "OS restart means
-    previous CC sessions no longer exist". That premise never held — the API is
-    started *by* a live CC session (and gets restarted mid-session via the
-    restart tool or the watcher), so a restart says nothing about session
-    liveness. The effect was a full-table wipe on every boot: production carried
-    2,568 agent rows with exactly 2 non-empty ``session_id``, and the events log
-    shows the sweep in the act (five rows updated inside one second, changes
-    ``["status","current_task","session_id"]`` for busy rows and ``["session_id"]``
-    for the rest). This is the same class of bug as the SessionEnd wipe fixed in
-    91e07ad and the Stop mode-2 global clobber removed alongside it; this was the
-    third and last copy.
-
-    Consequences of the wipe went well beyond a NULL column: leader reuse keys on
-    ``find_agents_by_session``, so a wiped session could not find its own leader
-    and minted a fresh row on every resume, and token attribution lost the
-    agent→session hop entirely.
-
-    Also sets waiting agents with >1 hour of inactivity to offline. On a node that
-    syncs, only agents that came from this node (``scope``, see StateReaper).
-    """
-    from datetime import timedelta
-
-    stale_cutoff = utc_now() - timedelta(hours=1)
-    teams = await repo.list_teams()
-    reconciled = 0
-    stale_count = 0
-    for team in teams:
-        agents = await repo.list_agents(team.id, origins=scope.origins)
-        for agent in agents:
-            from aiteam.services.agent_liveness import codex_owned_container
-
-            if codex_owned_container(team, agent):
-                # Startup is automatic; docs/codex-leader-liveness-design.md.
-                # Never fall back to a generic write after a stale owner CAS.
-                if agent.status == AgentStatus.BUSY:
-                    changed = await repo.startup_reconcile_codex_owner(agent, team, status="waiting", now=utc_now())
-                    if changed is None:
-                        continue
-                    agent = changed
-                    reconciled += 1
-                if agent.status == AgentStatus.WAITING and agent.last_active_at and agent.last_active_at < stale_cutoff:
-                    changed = await repo.startup_reconcile_codex_owner(agent, team, status="offline", now=utc_now())
-                    stale_count += changed is not None
-                continue
-            was_busy = agent.status == AgentStatus.BUSY
-            if was_busy:
-                await repo.update_agent(
-                    agent.id,
-                    status=AgentStatus.WAITING.value,
-                    current_task=None,
-                )
-                reconciled += 1
-
-            # Clean up stale agents: waiting with >1 hour inactivity -> offline
-            effective_status = AgentStatus.WAITING.value if was_busy else agent.status
-            if (
-                effective_status in (AgentStatus.WAITING, AgentStatus.WAITING.value)
-                and agent.last_active_at
-                and agent.last_active_at < stale_cutoff
-            ):
-                await repo.update_agent(agent.id, status=AgentStatus.OFFLINE.value)
-                stale_count += 1
-
-    if reconciled > 0:
-        logger.warning(
-            "Startup reconciliation: %d busy agents reset to waiting (identity kept)",
-            reconciled,
-        )
-    else:
-        logger.info("Startup reconciliation: no reset needed")
-    if stale_count > 0:
-        logger.info("Startup reconciliation: %d stale waiting agents set to offline", stale_count)
-
-
 async def init_dependencies(app: object | None = None) -> None:
     """Initialize all dependencies (called during lifespan startup).
 
@@ -769,11 +694,12 @@ async def init_dependencies(app: object | None = None) -> None:
     )
     _hook_translator = HookTranslator(repo=_repository, event_bus=_event_bus)
     _task_wall_engine = TaskWallEngine(repo=_repository)
+    await _start_local_session_features(_repository)
     _asset_backup = await _start_asset_backup(_repository, _db_url, node)
 
-    # Startup reconciliation: clear lingering BUSY states (governance, not a migration);
-    # link orphan teams to their members' project. Session face: each node its own rows.
-    await _startup_reconciliation(_repository, governance)
+    # Link orphan teams to their members' project. Session face: each node its own rows.
+    # Members' states are not reset here: a start says nothing about whether their
+    # sessions live, and stale ones are the StateReaper's (design 4.3, reduction 3).
     await _auto_create_projects(_repository, governance.origins)
 
     # Backfills write the shared face: on an edge they are the center's to run.
@@ -788,17 +714,26 @@ async def init_dependencies(app: object | None = None) -> None:
     await request_ledger.mark_opened()
 
     # Start StateReaper background harvester. On an edge, the shared-face writes of
-    # its governance go to the center like any other, and it claims its own wakes.
+    # its governance go to the center like any other.
     shared_writer = _edge.submit if _edge is not None else None
     _reaper = StateReaper(repo=_repository, event_bus=_event_bus, scope=governance,
-                          shared_writer=shared_writer,
-                          wake_claimer=_edge.claim_wakes if _edge is not None else None)
+                          shared_writer=shared_writer)
     _reaper.start()
 
     # Start WatchdogRunner background patrol
     _watchdog_checker = WatchdogChecker(repo=_repository, scope=governance, shared_writer=shared_writer)
     _watchdog_runner = WatchdogRunner(checker=_watchdog_checker, event_bus=_event_bus)
     _watchdog_runner.start()
+
+
+async def _start_local_session_features(repo: StorageRepository) -> None:
+    """Share the process check once the node role is known."""
+    wake_entry.start()
+    config = await asyncio.to_thread(settings_file.load_config)
+    process_reason = await wake_switches.start(config)
+    await asyncio.to_thread(launch_settings.start, config, process_reason)
+    await launch_arrivals.start(repo, recover=launch_settings.unavailable_reason() is None)
+    await launch_files.cleanup_expired()
 
 
 async def _start_asset_backup(repo: StorageRepository, db_url: str, node: NodeStatus) -> AssetBackup:
@@ -919,6 +854,15 @@ async def _run_startup_backfills(repo: StorageRepository) -> None:
     await _backfill_task_memos(repo)
 
 
+async def drain_session_jobs(*, leave_leftovers: bool = False) -> None:
+    """Stop accepting launches and share one shutdown budget with the hook jobs."""
+    launch_settings.start({}, "not_started")
+    drains = [drain_launches(timeout=BACKGROUND_DRAIN_TIMEOUT_SECONDS, leave_leftovers=leave_leftovers)]
+    if _hook_translator is not None:
+        drains.append(_hook_translator.drain(timeout=BACKGROUND_DRAIN_TIMEOUT_SECONDS, leave_leftovers=leave_leftovers))
+    await asyncio.gather(*drains)
+
+
 async def cleanup_dependencies() -> None:
     """Clean up all dependencies (called during lifespan shutdown)."""
     global _repository, _memory_store, _event_bus, _manager, _reaper  # noqa: PLW0603
@@ -931,8 +875,10 @@ async def cleanup_dependencies() -> None:
     # hook 后台作业（用量记账、workflow 对账）有界收尾，必须在 close_db 之前。等不完的
     # 会被取消，WARNING 逐个列出键和补救方式：SessionEnd 终测与子 agent 记账不会自动重算。
     # HTTP shutdown 硬退、不走这里，由 routes/system._delayed_exit 自己 drain。
-    if _hook_translator is not None:
-        await _hook_translator.drain(timeout=BACKGROUND_DRAIN_TIMEOUT_SECONDS)
+    await drain_session_jobs()
+    # Wake push jobs write the ledger: they end (or are cancelled) before close_db too.
+    wake_switches.stop()
+    await wake_entry.drain(timeout=BACKGROUND_DRAIN_TIMEOUT_SECONDS)
 
     # 请求账本（含 hook 入库计数）的未落库部分在退出前补落，否则当小时的计数随进程消失。
     # 走事件总线写库，所以在 close_db 之前；HTTP 硬退路径由 routes/system._delayed_exit 自己补。
@@ -945,15 +891,12 @@ async def cleanup_dependencies() -> None:
         _edge = None
     _center = None
 
-    # Stop WatchdogRunner first
-    if _watchdog_runner is not None:
-        await _watchdog_runner.stop()
-        _watchdog_runner = None
-
-    # Stop StateReaper
-    if _reaper is not None:
-        await _reaper.stop()
-        _reaper = None
+    # Both loops write to the database; a stop that would wait out the lock is left at
+    # the exit budget (exit_writes), and the lease is then not handed back: a new
+    # instance waits out its TTL. The release itself has the same bound of its own.
+    watchdog, reaper = _watchdog_runner, _reaper
+    _watchdog_runner = _reaper = None
+    await write_or_abandon({"governance_loops": _stop_governance_loops(watchdog, reaper)})
 
     await close_db()
     row_ids.set_natural_ids(False)
@@ -967,6 +910,22 @@ async def cleanup_dependencies() -> None:
     _task_wall_engine = None
     _asset_backup = None
     _feedback_auth = None
+
+
+async def _stop_governance_loops(watchdog: WatchdogRunner | None, reaper: StateReaper | None) -> None:
+    """Stop both loops at once, then hand the governance lease back, which either would renew until stopped.
+
+    At once: a loop whose write waits on the database lock must not keep the other
+    from being cancelled within the exit budget.
+    """
+    loops = []
+    if watchdog is not None:
+        loops.append(watchdog.stop())
+    if reaper is not None:
+        loops.append(reaper.stop_loop())
+    await asyncio.gather(*loops)
+    if reaper is not None:
+        await reaper.stop()  # its loop has stopped: this hands the lease back
 
 
 def get_sync_node() -> NodeStatus:
@@ -1138,6 +1097,11 @@ def asset_backup_if_started() -> AssetBackup | None:
     return _asset_backup
 
 
+def repository_if_started() -> StorageRepository | None:
+    """The default repository, or None outside the API's lifetime (the config-folder scope keeps memory only)."""
+    return _repository
+
+
 def _db_folder(repo: StorageRepository) -> Path:
     """The folder of the request's database: where feedback keeps its files (like the backup's store)."""
     from sqlalchemy.engine import make_url
@@ -1170,15 +1134,6 @@ def get_feedback_service(repo: StorageRepository = Depends(get_repository),
 
     return FeedbackService(FeedbackRepository(repo.db_url), projects=projects, emit=bus.emit,
                            data_dir=_db_folder(repo), auth=auth)
-
-
-def get_reaper() -> StateReaper | None:
-    """Get the StateReaper singleton (owns the WakeAgentManager used by fleet dispatch).
-
-    Returns None when the reaper has not started yet (e.g. very early startup), so
-    callers must handle absence rather than assume it is always available.
-    """
-    return _reaper
 
 
 def get_task_wall_engine() -> TaskWallEngine:

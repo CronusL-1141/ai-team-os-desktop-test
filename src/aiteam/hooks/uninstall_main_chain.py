@@ -82,12 +82,10 @@ def _hook_core():
     try:
         spec = importlib.util.spec_from_file_location("hook_core", path)
         module = importlib.util.module_from_spec(spec)
-        sys.modules["hook_core"] = module
         spec.loader.exec_module(module)
-        return module
     except Exception:
-        sys.modules.pop("hook_core", None)
         return None
+    return sys.modules.setdefault("hook_core", module)
 
 
 def _path_core():
@@ -206,6 +204,8 @@ def plan() -> dict:
     elif seen.kind == "linked":
         refusal = (f"{chain_dir} is at or under a symbolic link ({versions.managed_paths.describe_link(seen.link)}), "
                    "not the folder the plugin created; remove or replace it by hand after checking where it points.")
+    elif (_path_core().chain_owner() or {}).get("installed_by") == "package":
+        refusal = ("The desktop app owns this Claude Code profile. Manage its connection in the desktop app.")
     elif (data_dir := _data_dir()) is None:
         refusal = ("The OS data folder cannot be found, so it is unknown whether a source install owns "
                    "this chain; run aiteam paths --locate and sort that out first.")
@@ -316,12 +316,16 @@ def apply(token: str, user_quote: str, now: float | None = None) -> dict:
 
 
 def _post(url: str, body: dict | None) -> bool:
+    """POST to the API through hook_core's opener, like every hook: the loopback is
+    reached directly, and the request declares the interface contract. Without the core,
+    a plain opener that never uses a proxy."""
     # ASCII escapes, not raw UTF-8: a lone surrogate has no UTF-8 form and would stop
     # the request here; escaped, it reaches the API, which replaces it for this route.
     data = json.dumps(body or {}).encode("utf-8")
     request = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # local API, never a proxy
+    core = _hook_core()
+    opener = core.api_opener() if core is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=API_TIMEOUT_S) as response:
             return 200 <= response.status < 300

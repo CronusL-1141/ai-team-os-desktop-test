@@ -33,10 +33,9 @@ golden，走的是"重算 golden + PR 内人审 golden diff"这条路。本测�
 
 新列为什么断言 NULL 而不是忽略
 ------------------------------
-`harness` / `harness_version` / `dispatch_call_id` / `reasoning_output_tokens` /
-`turn_id` 这几列是给 Codex 用的。纯 CC 回放要是往里写了值，说明采集侧已经开始按 CC
-的形状猜 Codex 的字段——那种脏数据事后分不出真假。列还没落地的分支上，本测试跳过并打
-印原因，不假绿。
+生成器的 `NEW_COLUMNS` 列出 Codex 专用列，包括承载进程的 `codex_host_pid` 和
+`codex_host_started_at`。纯 CC 回放逐列检查，缺列或写入任何非 NULL 值都会失败。
+`agents.harness` 则跟随快照比对，CC 创建的行应标记为 `claude-code`。
 """
 
 from __future__ import annotations
@@ -160,8 +159,7 @@ def test_whole_baseline_reproduces(replay):
 @pytest.mark.parametrize("column_id", NEW_COLUMN_IDS)
 def test_codex_columns_stay_null_on_a_cc_replay(replay, column_id):
     count = replay["extras"]["new_columns"][column_id]
-    if count is None:
-        pytest.skip(f"{column_id} 尚未落到 schema（另一簇并行加列中），本分支无从断言")
+    assert count is not None, f"{column_id} 不在 schema 里：这几列早已落地，缺了就是被删或改了名"
     assert count == 0, f"{column_id} 在纯 CC 回放里被写了 {count} 个非空值"
 
 

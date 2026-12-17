@@ -1,17 +1,20 @@
 import { useState } from 'react';
 import { RefreshCw, ScanLine } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
+import { useUsageImports } from '@/api/usageTransfer';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PricingCatalogStatusLine } from '@/components/usage/PricingCatalogStatusLine';
 import { PricingPlanCapacityPanel } from '@/components/usage/PricingPlanCapacityPanel';
 import { OtherNodesPlan } from '@/components/sync/OtherNodesPlan';
 import { useT } from '@/i18n';
 import { formatDateTimeSystemLocale } from '@/lib/datetime';
 import {
-  useCapturePricingAccount, useLabelPricingAccount, usePricingAccount,
-  usePricingAccounts, usePricingMonitor, useUpdatePricingMonitor,
-  type PricingAccount,
+  useCapturePricingAccount, useLabelPricingAccount, usePricingAccounts,
+  usePricingMonitor, useUpdatePricingMonitor, type PricingAccount,
 } from '@/api/accountUsage';
+import { usePricingPlanCapacity } from '@/api/pricingPlanUsage';
 import { monitorIntervalMilliseconds } from '@/lib/account-usage';
 import { accountErrorMessage } from '@/lib/account-connection';
 
@@ -121,16 +124,18 @@ function AccountLabelForm({ account, externalBusy, onBusyChange }: {
 }
 
 export function AccountUsagePage() {
-  const t = useT().accountUsage;
+  const all = useT();
+  const t = all.accountUsage;
   const client = useQueryClient();
   const accounts = usePricingAccounts();
+  const { data: imports } = useUsageImports();
   const [selected, setSelected] = useState('');
   const [panelBusy, setPanelBusy] = useState(false);
   const knownAccounts = accounts.data?.accounts ?? [];
   const preferredKey = selected || accounts.data?.current_account_key;
   const accountKey = knownAccounts.find((account) => account.account_key === preferredKey)?.account_key
     || knownAccounts[0]?.account_key || '';
-  const detail = usePricingAccount(accountKey, false);
+  const detail = usePricingPlanCapacity(accountKey);
   const capture = useCapturePricingAccount();
   const busy = panelBusy || capture.isPending;
   return (
@@ -161,7 +166,12 @@ export function AccountUsagePage() {
         </select>
       </label>}
       {detail.isLoading && Boolean(accountKey) && <p role="status" className="text-sm">{t.loading}</p>}
+      {Boolean(accountKey) && <PricingCatalogStatusLine accountKey={accountKey} />}
       {Boolean(accountKey) && <PricingPlanCapacityPanel accountKey={accountKey} />}
+      {Boolean(accountKey) && <p className="text-sm text-muted-foreground">
+        {t.planWindowOnly} <Link to="/usage/overview" className="text-primary underline underline-offset-2">{all.usageOverview.title}</Link>
+      </p>}
+      {Boolean(imports?.length) && <p className="text-sm text-muted-foreground">{t.planThisComputer}</p>}
       {Boolean(accountKey) && <details className="rounded-lg border">
         <summary className="cursor-pointer px-4 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t.accountSettings}</summary>
         <div className="space-y-5 border-t p-4">

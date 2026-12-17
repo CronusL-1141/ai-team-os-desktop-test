@@ -43,9 +43,10 @@ the same rule that governs every other hook script in this repository.
 
 Three blocks are not extractions. The path section resolves the OS data
 directory, the Claude Code config folder and the Codex home, and holds the
-address clients reach the API at and the opener they reach it through; it is the
-only place in the repository that spells those locations (I30, I30b), and package
-code reads it through ``aiteam.paths``. ``InvocationAudit`` is shared by the unread
+address clients reach the API at, the opener they reach it through and the
+interface contract that opener declares; it is the only place in the repository
+that spells those locations (I30, I30b), and package code reads it through
+``aiteam.paths``. ``InvocationAudit`` is shared by the unread
 entries with an explicit host so their state directories stay separate, and
 ``_sanitize_inline``, the single cleaner every
 hook applies to text other people wrote (channel messages, memories, briefings,
@@ -54,10 +55,12 @@ writes its own; ``scripts/check_invariants.sh`` (I24) fails if a second
 definition appears anywhere else. The direction-memory section after it is the one
 fetch and render behind every injection of the direction layer (the Claude Code
 session brief and sub-agent context, the Codex session start); each entry passes
-only its header, bullet and overflow line. The watermark section at the end (how full a
+only its header, bullet and overflow line. The watermark section after it (how full a
 sub-agent's context is, and the two reuse thresholds) is not an extraction
 either: it is the single implementation, which package code imports from here
 because hooks cannot import the package.
+``run_and_exit`` at the very end is how a hook whose fetch may outlive its
+answer ends its process (no interpreter teardown; the section says why).
 
 Not extracted on purpose (harness-specific, stays in each entry script):
 ``_INERT_TOOLS`` / ``_is_inert`` (the tool set differs per harness),
@@ -77,10 +80,12 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from enum import StrEnum
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 
 # ---------------------------------------------------------------------------
 # Paths (docs/config-dir-compat-design.md §2, §5.1)
@@ -223,6 +228,24 @@ def _same_directory(legacy_path: Path, canonical_path: Path, legacy: DataDirCand
         return bool(legacy.link_target) and os.path.realpath(legacy_path) == os.path.realpath(canonical_path)
 
 
+_API_DATA_DIR: DataDirResolution | None = None
+
+
+@contextmanager
+def bind_api_data_dir(selected: DataDirResolution) -> Iterator[None]:
+    """Keep the API's startup choice for its entire lifespan, including request and worker threads.
+
+    Closing even a read-only file handle opened by inspect_data_dir drops the process's
+    POSIX locks on that database. Another SQLite process can then unlink our live WAL.
+    """
+    global _API_DATA_DIR  # noqa: PLW0603 - one database per API process
+    previous, _API_DATA_DIR = _API_DATA_DIR, selected
+    try:
+        yield
+    finally:
+        _API_DATA_DIR = previous
+
+
 def resolve_data_dir() -> DataDirResolution:
     """Find the OS data directory (docs/config-dir-compat-design.md §5.1).
 
@@ -231,6 +254,8 @@ def resolve_data_dir() -> DataDirResolution:
     the data decides: legacy). A legacy location that links to the canonical one,
     or is a stub, counts as migrated. Both holding a database is a conflict.
     """
+    if selected := _API_DATA_DIR:
+        return selected
     canonical_path = _expand(DEFAULT_DATA_DIR)
     legacy_path = _expand(LEGACY_DATA_DIR)
     canonical = inspect_data_dir("canonical", canonical_path)
@@ -322,7 +347,17 @@ def cc_global_config() -> Path:
     not inside it. Always this process's own: the API binds the folder only, and
     reads no global config.
     """
-    configured = _env_path("CLAUDE_CONFIG_DIR")
+    return _cc_global_config(_env_path("CLAUDE_CONFIG_DIR"))
+
+
+def cc_global_config_for(folder: Path) -> Path:
+    """Global config for a selected logical folder, before its aliases are resolved."""
+    if folder == _expand(CC_DEFAULT_CONFIG_DIR) and folder != _env_path("CLAUDE_CONFIG_DIR"):
+        return _cc_global_config(None)
+    return _cc_global_config(folder)
+
+
+def _cc_global_config(configured: Path | None) -> Path:
     if configured is None:
         return _expand(CC_DEFAULT_GLOBAL_CONFIG)
     return configured / os.path.basename(CC_DEFAULT_GLOBAL_CONFIG)
@@ -352,12 +387,13 @@ def cc_main_chain_command_dir() -> str:
 
 # Who installed this config folder's main chain (docs/config-dir-compat-design.md
 # §4.3): a record next to the copies, so it moves with them. Written by the
-# installers through hook_versions (install.py: "source", auto_install.py: "plugin",
-# with ``previous``, the version a rollback returns to); read by the orphan check,
+# installers through hook_versions ("source", "plugin", or "package", with
+# ``previous``, the version a rollback returns to); read by the orphan check,
 # the install detection, the copy check and the left-over chain removal. Missing
 # means unknown, never "plugin". This section only reads it.
 CHAIN_OWNER_FILE = ".chain-owner.json"
-CHAIN_OWNERS = ("source", "plugin")
+_LEGACY_CHAIN_OWNERS = ("source", "plugin")
+CHAIN_OWNERS = (*_LEGACY_CHAIN_OWNERS, "package")
 
 
 def _json_object(path: Path) -> dict | None:
@@ -394,7 +430,7 @@ def main_chain_owner(data_dir: Path | None = None) -> dict:
     if (data_dir / "install_path.txt").exists():
         return {"installed_by": "source"}
     legacy = _json_object(data_dir / "main-chain.json") or {}
-    return legacy if legacy.get("installed_by") in CHAIN_OWNERS else {}
+    return legacy if legacy.get("installed_by") in _LEGACY_CHAIN_OWNERS else {}
 
 
 # Marketplace plugin keys of AI Team OS in Claude Code's plugin registry.
@@ -522,6 +558,54 @@ def codex_home(self_locate: bool = False, script: str | os.PathLike | None = Non
     return _expand(CODEX_DEFAULT_HOME)
 
 
+def configured_codex_sqlite_home(home: Path, config: bytes, *, expand_user: bool) -> Path | None:
+    """Resolve the top-level SQLite setting relative to its Codex config directory."""
+    import tomllib
+
+    directory = tomllib.loads(config.decode("utf-8")).get("sqlite_home")
+    if directory is None:
+        return None
+    if not isinstance(directory, str) or "\0" in directory:
+        raise ValueError("sqlite_home must be a path string")
+    return _codex_sqlite_directory(home, directory, expand_user=expand_user)
+
+
+def _codex_sqlite_directory(base: Path, directory: str, *, expand_user: bool) -> Path:
+    # Codex expands bare ~ and ~/ paths. A leading ~name is a literal component.
+    if directory == "~" or directory.startswith(("~/", f"~{os.sep}")):
+        if not expand_user:
+            raise ValueError("sqlite_home requires the Codex process's user home")
+        return base / _expand(directory)
+    return base / directory
+
+
+def _hook_codex_sqlite_home(home: Path) -> Path:
+    try:
+        configured = configured_codex_sqlite_home(home, (home / "config.toml").read_bytes(), expand_user=True)
+    except FileNotFoundError:
+        configured = None
+    except (OSError, ValueError, RecursionError):
+        import logging
+
+        logging.getLogger(__name__).warning("Unreadable or invalid Codex SQLite configuration; using Codex home")
+        return home
+
+    if configured is not None:
+        return configured
+    override = os.environ.get("CODEX_SQLITE_HOME", "").strip()
+    return _codex_sqlite_directory(Path.cwd(), override, expand_user=True) if override else home
+
+
+def codex_state_db_path(home: Path | None = None) -> Path:
+    """State DB for the user config layer, with env and Codex home fallbacks.
+
+    Config paths are relative to the config directory. Environment paths are
+    relative to this process's cwd, as in Codex when both run in the same cwd.
+    """
+    directory = _hook_codex_sqlite_home(home if home is not None else codex_home())
+    return Path(os.path.abspath(directory / "state_5.sqlite"))
+
+
 # The MIGRATING lock a data directory migration holds (aiteam.data_dir_migration
 # writes it): JSON {"pid", "host", "started_at"} in the directory being moved,
 # live for MIGRATION_LOCK_TTL seconds since it was taken or last refreshed (the
@@ -604,6 +688,44 @@ def _process_alive(pid: int) -> bool:
 API_HOST = "127.0.0.1"
 DEFAULT_API_PORT = 8000
 
+# The interface contract this code speaks (docs/shared-local-service-design.md 4.6): one
+# integer, raised when a REST route, a hook report or an MCP tool's REST call changes in
+# a way the other side of an older generation cannot handle. Every request through
+# ``api_opener`` declares it in CONTRACT_HEADER, so hooks, MCP servers and the CLI of any
+# installation tell the service which generation they are. A client may also name the
+# lowest service generation it works with in CONTRACT_NEEDS_HEADER; without it, its own.
+# The service refuses a client outside its window and says which side to update
+# (aiteam.api.contract); a request without the header is served as before.
+API_CONTRACT = 6
+CONTRACT_HEADER = "X-AITeam-Contract"
+CONTRACT_NEEDS_HEADER = "X-AITeam-Contract-Needs"
+# The status of that refusal. Its body (aiteam.types.ContractMismatch) says
+# error=contract_mismatch and carries the line to show the user.
+CONTRACT_REFUSED_STATUS = 426
+
+
+def contract_refusal(status: int, body: bytes | str) -> str | None:
+    """The line to show the user when the service refused this client's interface
+    contract (a CONTRACT_REFUSED_STATUS answer whose body says contract_mismatch);
+    None for any other answer.
+
+    A refusal is not an outage: the service answered, and answers the same until one
+    side is updated. A client shows the line, and neither redelivers the request nor
+    restarts the service over it. Every client asks this one function.
+    """
+    if status != CONTRACT_REFUSED_STATUS:
+        return None
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(answer, dict) or answer.get("error") != "contract_mismatch":
+        return None
+    detail = answer.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        return detail
+    return "本机服务与本会话的安装接口不兼容，拒绝了这次请求。"
+
 
 def api_port_file() -> Path:
     """The file the API writes its port to; raises ``DataDirMissing`` like ``os_data_dir``."""
@@ -653,7 +775,7 @@ class _LoopbackDirectProxyHandler(urllib.request.ProxyHandler):
         return super().proxy_open(req, proxy, kind)
 
 
-def api_opener(*handlers) -> urllib.request.OpenerDirector:
+def api_opener(*handlers, declare: bool = True) -> urllib.request.OpenerDirector:
     """A urllib opener for requests to the API, with ``handlers`` added.
 
     A loopback host is reached directly whatever HTTP_PROXY and NO_PROXY say, an
@@ -661,16 +783,26 @@ def api_opener(*handlers) -> urllib.request.OpenerDirector:
     cannot reach this machine's loopback, or reaches it the long way with the request
     body in hand. NO_PROXY=localhost alone does not cover 127.0.0.1. Other hosts keep
     the environment's proxies.
+
+    Every request it opens declares this code's interface contract (CONTRACT_HEADER),
+    unless the request names one itself. With ``declare=False`` none is added: a request
+    sent on behalf of a client from before contracts goes out as that client sent it.
     """
-    return urllib.request.build_opener(_LoopbackDirectProxyHandler(), *handlers)
+    opener = urllib.request.build_opener(_LoopbackDirectProxyHandler(), *handlers)
+    if declare:
+        opener.addheaders.append((CONTRACT_HEADER, str(API_CONTRACT)))
+    return opener
 
 
 _API_OPENER: urllib.request.OpenerDirector | None = None
 
 
-def open_api(request: urllib.request.Request | str, timeout: float):
-    """``urlopen`` for a request to the API, through ``api_opener`` (built once, like urlopen's)."""
+def open_api(request: urllib.request.Request | str, timeout: float, *, declare: bool = True):
+    """``urlopen`` for a request to the API, through ``api_opener`` (built once, like urlopen's;
+    the rare undeclared request, ``declare=False``, through one of its own)."""
     global _API_OPENER
+    if not declare:
+        return api_opener(declare=False).open(request, timeout=timeout)
     if _API_OPENER is None:
         _API_OPENER = api_opener()
     return _API_OPENER.open(request, timeout=timeout)
@@ -1373,3 +1505,60 @@ def last_assistant_ctx_tokens(path: Path) -> int | None:
     """
     recent = recent_assistant_ctx_tokens(path, 1)
     return recent[0] if recent else None
+
+
+# ---------------------------------------------------------------------------
+# Process exit
+#
+# On CPython 3.12 a daemon thread that takes the GIL back while the interpreter
+# tears down can read its own thread state after Py_FinalizeEx has freed it: the
+# process dies of SIGSEGV after the hook has answered, and macOS shows "Python
+# quit unexpectedly". So no thread may be alive when the teardown starts. A
+# thread that can always be stood down is joined at exit (workflow_reminder's
+# watchdog, which hit this: it is set free as the guards answer). A fetch past
+# its deadline cannot be, as it may stay blocked in a read: a hook with one ends
+# through run_and_exit, with no teardown to race
+# (tests/manual/tools_hook_exit_race.py).
+# ---------------------------------------------------------------------------
+
+
+def run_and_exit(entry: Callable[[], object]) -> NoReturn:
+    """Run a hook script's entry, flush stdout and stderr, and end the process at once (os._exit).
+
+    The exit status is the one the interpreter would have given: SystemExit's
+    code (None 0, an int as is, anything else written to stderr and 1), 1 after
+    the traceback of an uncaught exception, 120 when a flush fails.
+    KeyboardInterrupt is left to the interpreter.
+    """
+    try:
+        entry()
+        status = 0
+    except SystemExit as stop:
+        status = _exit_status(stop.code)
+    except Exception:
+        sys.excepthook(*sys.exc_info())
+        status = 1
+    os._exit(status if _flushed(sys.stdout, sys.stderr) else 120)
+
+
+def _exit_status(code: object) -> int:
+    """The status the interpreter ends with for SystemExit(code)."""
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return code
+    sys.stderr.write(f"{code}\n")
+    return 1
+
+
+def _flushed(*streams) -> bool:
+    """Flush each open stream; False when a flush fails."""
+    ok = True
+    for stream in streams:
+        if stream is None or getattr(stream, "closed", False):
+            continue
+        try:
+            stream.flush()
+        except Exception:
+            ok = False
+    return ok

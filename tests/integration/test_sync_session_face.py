@@ -27,7 +27,6 @@ from aiteam.sync import hlc  # noqa: E402
 from aiteam.types import (  # noqa: E402
     PlanUsageSnapshot,
     PricingAccount,
-    PricingPlanSnapshot,
     PricingQuotaSnapshot,
 )
 
@@ -204,11 +203,11 @@ def test_usage_rows_arrive_as_observed_and_the_center_does_not_project_them(clus
         elsewhere = center.get("/api/account-usage/other-nodes").json()["data"]["items"]
         assert [(item["origin_node"], item["snapshot_id"]) for item in elsewhere] == [(EDGE_ID, "air-plan")]
         assert edge.get("/api/account-usage/other-nodes").json()["data"]["items"] == []
-        raw = center.get(f"/api/account-usage/{key}", params={"include_pricing": "false"})
+        raw = center.get(f"/api/account-usage/{key}")
         assert raw.status_code == 200, raw.text
         center_view = raw.json()["data"]
-        edge_view = edge.get(f"/api/account-usage/{key}", params={"include_pricing": "false"}).json()["data"]
-    assert center_view["plan_estimates"] == [] and len(edge_view["plan_estimates"]) == 1
+        edge_view = edge.get(f"/api/account-usage/{key}").json()["data"]
+    assert center_view["pricing_plan_estimates"] == [] and len(edge_view["pricing_plan_estimates"]) == 1
 
 
 # -- acceptance 5 -------------------------------------------------------------------
@@ -532,12 +531,7 @@ def test_an_edge_without_its_identity_file_keeps_recording_and_queues_its_shared
 # -- review S4: every offline-capable shared write of an edge session --------------------
 
 def _every_shared_write(edge: httpx.Client, cluster: Cluster, team: str, agent: str, tag: str) -> list[tuple]:
-    """Each offline-capable shared-face write route once, from an edge session (aiteam.sync.surface).
-
-    ``PUT /api/scheduler/wake-pause-all`` and ``wake-resume-all`` are left out: they are
-    answered by ``/{task_id}`` (404) before they are reached, a routing fault outside
-    the sync (noted in the review of this stage).
-    """
+    """Each offline-capable shared-face write route once, from an edge session (aiteam.sync.surface)."""
     pid = cluster.project_id
     done: list[tuple] = []
 
@@ -584,9 +578,6 @@ def _every_shared_write(edge: httpx.Client, cluster: Cluster, team: str, agent: 
     invalidated = edge.post("/api/memories/invalidate", json={"content_match": f"second {tag}"}, headers=scope)
     done.append(("POST", "/api/memories/invalidate", invalidated.status_code))
     assert other.status_code == 200 and invalidated.status_code == 200, invalidated.text
-    scheduled = call("POST", "/api/scheduler", {"name": f"tick {tag}", "interval_seconds": 3600,
-                                                "action_type": "wake_agent", "team_id": team})
-    call("PUT", f"/api/scheduler/{scheduled['id']}", {"enabled": False})
     report = edge.post("/api/reports", json={"author": tag, "topic": f"r-{tag}", "content": "body"}, headers=scope)
     done.append(("POST", "/api/reports", report.status_code))
     first = call("POST", "/api/leader-briefings", {"title": f"decide {tag}", "project_id": pid})
@@ -613,7 +604,7 @@ def test_every_offline_capable_shared_write_of_an_edge_session_leaves_one_writer
         cluster.tunnel.cut()
         cluster.wait_detached()
         offline = _every_shared_write(edge, cluster, team, agent, "offline")
-    assert len({(m, p) for m, p, _ in online}) == 32 == len({(m, p) for m, p, _ in offline})
+    assert len({(m, p) for m, p, _ in online}) == 30 == len({(m, p) for m, p, _ in offline})
     cluster.tunnel.open()
     cluster.converge()
     assert cluster.edge.sql("SELECT DISTINCT state FROM sync_outbox") == [("acked",)]
@@ -622,28 +613,28 @@ def test_every_offline_capable_shared_write_of_an_edge_session_leaves_one_writer
 
 # -- review S3: an anchor is set at the sample of the node that resets ------------------
 
-def _paired_sample(node, key: str, snapshot_id: str, percent: int) -> None:
-    """A price sample and its quota twin saved on ``node``, as its capture saves them."""
+def _quota_observation(node, key: str, snapshot_id: str, percent: int) -> None:
+    """One quota observation saved on ``node``, as its capture saves it."""
     observed = utc_now() - timedelta(seconds=5)
     fields = {"snapshot_id": snapshot_id, "account_key": key, "limit_id": "codex", "window_duration_ms": 604_800_000,
               "resets_at": observed + timedelta(days=3), "observed_at": observed, "used_percent": percent}
     quota = PricingQuotaSnapshot(**fields, source="codex_app_server")
-    price = PricingPlanSnapshot(**fields)
+    plan = PlanUsageSnapshot(**fields, activity_tokens=None, activity_scope=None, activity_observed_at=None)
     node.write("INSERT INTO account_usage_snapshots (snapshot_id, account_key, observed_at, payload, origin_node) "
                "VALUES (?, ?, ?, ?, ?)", snapshot_id, key, _stamp(observed), quota.model_dump_json(), node.node_id)
-    node.write("INSERT INTO account_plan_price_snapshots (id, account_key, observed_at, payload, origin_node) "
-               "VALUES (?, ?, ?, ?, ?)", snapshot_id, key, _stamp(observed), price.model_dump_json(), node.node_id)
+    node.write("INSERT INTO account_plan_snapshots (id, account_key, observed_at, payload, origin_node) "
+               "VALUES (?, ?, ?, ?, ?)", snapshot_id, key, _stamp(observed), plan.model_dump_json(), node.node_id)
 
 
 def test_a_plan_anchor_reset_on_the_edge_is_set_at_the_edges_own_sample(cluster: Cluster) -> None:
-    """The price summaries are partitioned: the edge folds its own samples. Its reset picks
+    """Observations are partitioned: the edge reads its own. Its reset picks
     its own latest sample and the center stores it for everyone, so the edge's manual
     cycle starts there; a center that picked from its own samples would have none."""
     key = "d" * 64
     account = PricingAccount(account_key=key, label="work", created_at=utc_now())
     cluster.edge.write("INSERT INTO account_usage_accounts (account_key, created_at, payload, origin_node) "
                        "VALUES (?, ?, ?, ?)", key, _stamp(utc_now()), account.model_dump_json(), EDGE_ID)
-    _paired_sample(cluster.edge, key, "air-sample-1", 20)
+    _quota_observation(cluster.edge, key, "air-sample-1", 20)
     with cluster.edge.client() as edge:
         response = edge.post(f"/api/account-usage/{key}/plan-anchor/reset",
                              json={"limit_id": "codex", "window_duration_ms": 604_800_000})
@@ -653,10 +644,10 @@ def test_a_plan_anchor_reset_on_the_edge_is_set_at_the_edges_own_sample(cluster:
         cluster.converge()
         assert cluster.center.sql("SELECT json_extract(payload, '$.snapshot_id'), origin_node "
                                   "FROM account_plan_price_anchors") == [("air-sample-1", EDGE_ID)]
-        estimates = edge.get(f"/api/account-usage/{key}", params={"include_pricing": "false"}).json()["data"]
+        estimates = edge.get(f"/api/account-usage/{key}").json()["data"]
         assert [(e["start_snapshot_id"], e["status"]) for e in estimates["pricing_plan_estimates"]] == [
             ("air-sample-1", "collecting")]
-        _paired_sample(cluster.edge, key, "air-sample-2", 21)
+        _quota_observation(cluster.edge, key, "air-sample-2", 21)
         again = edge.post(f"/api/account-usage/{key}/plan-anchor/reset",
                           json={"limit_id": "codex", "window_duration_ms": 604_800_000}).json()["data"]
         assert (again["snapshot_id"], again["revision"]) == ("air-sample-2", 2)

@@ -50,7 +50,7 @@ def test_resolving_a_folder_is_a_read_unless_it_creates_the_project(table) -> No
 
 
 def test_deletions_and_the_ecosystem_archive_are_online_only(table) -> None:
-    for method, path in (("DELETE", "/api/projects/p1"), ("DELETE", "/api/scheduler/s1"),
+    for method, path in (("DELETE", "/api/projects/p1"), ("DELETE", "/api/reports/r1"),
                          ("POST", "/api/ecosystem/tags"), ("PUT", "/api/account-usage/k/plan-anchor")):
         surface = table.match(method, path).surface
         assert surface.face is SyncFace.SHARED and not surface.offline_ok, (method, path)
@@ -64,3 +64,28 @@ def test_a_plan_anchor_is_chosen_where_its_samples_are(table) -> None:
 def test_path_parameters_name_the_row_a_merge_rule_edits(table) -> None:
     match = table.match("PUT", "/api/tasks/abc")
     assert match.template == "/api/tasks/{task_id}" and match.params == {"task_id": "abc"}
+
+
+def test_an_in_process_replay_names_this_machine_and_carries_no_browser_provenance() -> None:
+    """call_app fixes Host and drops Origin and Sec-Fetch-Site whatever the operation carried;
+    the rest of its headers arrive. Checked on an app that only records what it receives."""
+    import asyncio
+
+    from aiteam.paths import API_HOST
+    from aiteam.sync.routing import call_app
+
+    seen: list[dict[str, str]] = []
+
+    async def recorder(scope, receive, send) -> None:
+        seen.append({name.decode(): value.decode() for name, value in scope["headers"]})
+        await receive()
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    status, _, _ = asyncio.run(call_app(recorder, "POST", "/api/tasks/t1/memo", headers={
+        "Host": "evil.example", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site",
+        "X-Project-Id": "p1", "content-type": "application/json"}, body=b"{}"))
+    assert status == 204
+    assert seen[0]["host"] == API_HOST
+    assert not {"origin", "sec-fetch-site"} & set(seen[0])
+    assert seen[0]["x-project-id"] == "p1" and seen[0]["content-type"] == "application/json"

@@ -97,6 +97,7 @@ RETIRED_HOOK_SCRIPTS = (
     "autopilot_auto_stop.py",
     "cc_task_bridge.py",
     "meeting_ecosystem_writeback.py",
+    "turn_end_guard.py",
 )
 
 
@@ -502,7 +503,7 @@ def _sync_and_check(notice, plugin_ver, state: dict):
     """
     core = _hook_core(notice)
     owner = _chain_owner(notice, core)
-    if owner == "source":
+    if owner in ("source", "package"):
         return []
     _sync_main_chain(core, owner)
     remaining = _main_chain_diff(core)
@@ -607,12 +608,20 @@ def main():
         except Exception:
             pass
 
+    # Loading the path resolver must leave even the plugin's bytecode cache alone.
+    previous_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        notice = _user_notice()
+        core = _hook_core(notice)
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
+    if core is not None and (core.chain_owner() or {}).get("installed_by") == "package":
+        return
+
     # Self-heal: converge the plugin manifest to this interpreter's absolute path.
     _self_heal_interpreter()
-
     payload = _read_payload()
-    notice = _user_notice()
-    core = _hook_core(notice)
     _prepare_data_dir(core)
     plugin_ver = _plugin_version()
     installed_ver = _installed_version()
