@@ -1,8 +1,7 @@
-name: Verify Windows desktop file identity and UTF-8 pipes
+name: Windows probe
 on: workflow_dispatch
 permissions:
   contents: read
-
 jobs:
   probe:
     runs-on: windows-2025
@@ -14,81 +13,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12.10"
-      - name: Install the checked-out revision
-        run: python -m pip install -q -e ".[dev]"
-      - name: Verify the path and open descriptor for a real Windows executable
+      - run: python -m pip install -q -e ".[dev]"
+      - name: How a free loopback port answers
         shell: python
         run: |
-          import hashlib, os, shutil, sys, tempfile
-          from pathlib import Path
-          from aiteam.desktop import removal
-
-          assert os.name == "nt"
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
-              root = Path(tmp).resolve()
-              exe = root / "launcher.exe"
-              shutil.copyfile(sys.executable, exe)
-              before = exe.stat(follow_symlinks=False)
-              with exe.open("rb") as stream:
-                  opened = os.fstat(stream.fileno())
-                  expected = hashlib.file_digest(stream, "sha256").hexdigest()
-              for key in ("st_mode", "st_ctime_ns", "st_birthtime_ns", "st_dev", "st_ino"):
-                  print(key, getattr(before, key), getattr(opened, key))
-              assert removal._digest(root, exe, before) == expected
-              other = root / "other.exe"
-              shutil.copy2(exe, other)
-              other.replace(exe)
+          import socket, time
+          from aiteam.runtime import identity, inspection
+          def free():
+              with socket.socket() as s:
+                  s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+          for limit in (0.25, 1, 5):
+              port, start = free(), time.perf_counter()
               try:
-                  removal._digest(root, exe, before)
-              except OSError:
-                  print("Replaced file refused")
-              else:
-                  raise AssertionError("unexpected file accepted")
-      - name: Check legacy pipes, installation and release fixtures
-        run: >-
-          python -m pytest -q
-          tests/unit/desktop/test_installer_uninstall.py::test_installer_records_executable_with_windows_path_and_handle_metadata
-          tests/unit/desktop/test_release_fixture_encoding.py
-          tests/unit/test_cli_windows_streams.py
-      - name: Start and stop the real service through cp1252 pipes under an isolated Unicode home
-        shell: python
-        run: |
-          import json, os, socket, subprocess, sys, tempfile
-          from pathlib import Path
-
-          assert os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
-              home = Path(tmp).resolve() / "\u672c\u673a \u7528\u6237"
-              data = home / "state"
-              data.mkdir(parents=True)
-              db = data / "desktop.db"
-              with socket.socket() as sock:
-                  sock.bind(("127.0.0.1", 0))
-                  port = sock.getsockname()[1]
-              assert port != 8000
-              (data / "api_port.txt").write_text(str(port), encoding="ascii")
-              env = {key: value for key, value in os.environ.items()
-                     if not key.startswith(("AITEAM_", "CLAUDE_", "CODEX_", "PYTHON"))}
-              env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
-                         AITEAM_DATA_DIR=str(data), AITEAM_DB_PATH=str(db), CLAUDE_CONFIG_DIR=str(home / "cc"),
-                         CODEX_HOME=str(home / "codex"), FASTMCP_CHECK_FOR_UPDATES="off",
-                         PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict", NO_PROXY="*")
-
-              def invoke(module, command):
-                  result = subprocess.run([sys.executable, "-B", "-m", module, "service", command, "--json"],
-                                          cwd=home, env=env, capture_output=True, timeout=120)
-                  print(module, command, "rc", result.returncode)
-                  if result.returncode:
-                      raise RuntimeError(ascii((result.stdout[-800:], result.stderr[-1500:])))
-                  reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
-                  assert reply["ok"], ascii(reply)
-                  if command != "stop":
-                      assert reply["state"] == "running" and reply["port"] == port, ascii(reply)
-                      assert Path(reply["db_path"]).samefile(db), ascii(reply)
-                  return reply
-
-              try:
-                  first = invoke("aiteam.cli.app", "start")
-                  assert invoke("aiteam", "status")["pid"] == first["pid"]
-              finally:
-                  invoke("aiteam.cli.app", "stop")
+                  socket.create_connection(("127.0.0.1", port), timeout=limit).close(); said = "connected"
+              except OSError as exc:
+                  said = type(exc).__name__
+              print("connect limit", limit, said, round(time.perf_counter() - start, 3))
+          port = free(); start = time.perf_counter()
+          print("listening() free", inspection.listening("127.0.0.1", port), round(time.perf_counter() - start, 3))
+          start = time.perf_counter()
+          print("listener_pids free", identity.listener_pids(port, timeout=2), round(time.perf_counter() - start, 3))
+          with socket.socket() as busy:
+              busy.bind(("127.0.0.1", 0)); busy.listen(); port = busy.getsockname()[1]; start = time.perf_counter()
+              print("listener_pids busy", len(identity.listener_pids(port, timeout=2)), round(time.perf_counter() - start, 3))
+              for name, flag in (("plain", None), ("exclusive", socket.SO_EXCLUSIVEADDRUSE)):
+                  with socket.socket() as trial:
+                      if flag is not None: trial.setsockopt(socket.SOL_SOCKET, flag, 1)
+                      try: trial.bind(("127.0.0.1", port)); print("bind busy", name, "allowed")
+                      except OSError as exc: print("bind busy", name, type(exc).__name__, exc.winerror)
