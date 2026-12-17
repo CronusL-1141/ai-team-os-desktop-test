@@ -1,250 +1,48 @@
-name: Windows desktop lifecycle with long paths disabled
-
+name: Windows probe
 on: workflow_dispatch
-
 permissions:
   contents: read
-
 jobs:
-  lifecycle:
+  targeted:
     runs-on: windows-2025
-    timeout-minutes: 35
-    env:
-      TARGET: x86_64-pc-windows-msvc
-      PYTHONUTF8: "1"
-      PYTHONDONTWRITEBYTECODE: "1"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Build the candidate and update rehearsal payloads
+          python-version: "3.12.10"
+      - run: python -m pip install -q -e ".[dev]"
+      - name: Tests of the areas this change touches
         shell: bash
         run: |
-          rustup toolchain install 1.97.1 --profile minimal --target "$TARGET"
-          export RUSTUP_TOOLCHAIN=1.97.1
-          python -m pip install -e . 'hatchling>=1.32,<2'
-          cp -R plugin/dashboard-dist dashboard/dist
-          python -m desktop.bundle prepare --target "$TARGET" --assets-dir "$RUNNER_TEMP/desktop-paths/assets"
-          python -m desktop.release.native prepare --target "$TARGET" --stage "$RUNNER_TEMP/desktop-paths"
-      - name: Install, start, update and uninstall with the native launchers
-        shell: python
-        run: |
-          import json
-          import os
-          import shutil
-          import socket
-          import sqlite3
-          import subprocess
-          import sys
-          import winreg
-          from contextlib import closing, contextmanager
-          from functools import partial
-          from pathlib import Path
-
-          import httpx
-          import psutil
-          from aiteam.desktop import layout
-
-          if not (
-              sys.platform == "win32"
-              and sys.getwindowsversion().build == 26100
-              and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-              and os.environ.get("GITHUB_ACTIONS") == "true"
-              and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-          ):
-              raise RuntimeError("This probe requires a disposable GitHub-hosted Windows 2025 job")
-
-          @contextmanager
-          def long_paths_disabled():
-              name = "LongPathsEnabled"
-              with winreg.OpenKey(
-                  winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem",
-                  access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
-              ) as key:
-                  try:
-                      original = winreg.QueryValueEx(key, name)
-                  except FileNotFoundError:
-                      original = None
-
-                  winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 0)
-                  try:
-                      assert winreg.QueryValueEx(key, name) == (0, winreg.REG_DWORD)
-                      yield
-                  finally:
-                      if original is None:
-                          winreg.DeleteValue(key, name)
-                      else:
-                          value, kind = original
-                          winreg.SetValueEx(key, name, 0, kind, value)
-                          assert winreg.QueryValueEx(key, name) == original
-                      print("Restored LongPathsEnabled", flush=True)
-
-          def verify_path_limit(profile):
-              probe = r"""
-          import ctypes
-          import os
-          import sys
-          from ctypes import wintypes
-          from pathlib import Path
-
-          directory = Path(sys.argv[1]) / ("a" * 85) / ("b" * 85)
-          directory.mkdir(parents=True)
-          long_file = directory / ("c" * 85)
-          assert len(str(long_file)) > 260 and len(str(directory)) < 248
-
-          kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-          create = kernel.CreateFileW
-          create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-          create.restype = wintypes.HANDLE
-          kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-          kernel.CloseHandle.restype = wintypes.BOOL
-
-          def create_new(path):
-              handle = create(path, 0x40000000, 0, None, 1, 0x80, None)
-              if handle == ctypes.c_void_p(-1).value:
-                  return ctypes.get_last_error()
-              if not kernel.CloseHandle(handle):
-                  raise ctypes.WinError(ctypes.get_last_error())
-              return 0
-
-          assert create_new(str(directory / "short.txt")) == 0
-          result = create_new(str(long_file))
-          assert result in (3, 206), f"Expected the path limit to refuse the file, got {result}"
-          extended = "\\\\?\\" + str(long_file)
-          assert create_new(extended) == 0
-          Path(extended).unlink()
-          print(f"Fresh process {os.getpid()}: {len(str(long_file))} characters, Win32 error {result}")
-          """
-              subprocess.run([sys.executable, "-I", "-c", probe, str(profile)], check=True, timeout=30)
-
-          def fixture_environment(profile, local, data, database, scratch):
-              system = ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE")
-              return {key: os.environ[key] for key in system if key in os.environ} | {
-                  "USERPROFILE": str(profile), "HOME": str(profile), "LOCALAPPDATA": str(local),
-                  "APPDATA": str(profile / "AppData" / "Roaming"),
-                  "HOMEDRIVE": profile.drive, "HOMEPATH": str(profile)[len(profile.drive):],
-                  "TEMP": str(scratch), "TMP": str(scratch),
-                  "PATH": str(Path(os.environ["SystemRoot"]) / "System32"),
-                  "AITEAM_DATA_DIR": str(data), "AITEAM_DB_PATH": str(database),
-                  "CODEX_HOME": str(profile / ".codex"), "CLAUDE_CONFIG_DIR": str(profile / ".claude"),
-                  "PYTHONUTF8": "1", "FASTMCP_CHECK_FOR_UPDATES": "off",
-              }
-
-          def listeners(port):
-              return {(item.laddr.ip, item.pid) for item in psutil.net_connections(kind="tcp")
-                      if item.status == psutil.CONN_LISTEN and item.laddr.port == port}
-
-          def launcher(directory, name, *args, env, data, port):
-              assert int((data / "api_port.txt").read_text(encoding="utf-8")) == port and port >= 49152
-              argv = [str(layout.executable(directory, name)), *args]
-              print("Calling", argv, flush=True)
-              result = subprocess.run(
-                  argv, cwd=data, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                  text=True, encoding="utf-8", errors="replace", timeout=300,
-              )
-              if result.returncode:
-                  raise RuntimeError(f"Launcher exited {result.returncode}\n{result.stdout}\n{result.stderr}")
-              print(result.stdout, end="", flush=True)
-              reply = json.loads(result.stdout)
-              assert reply["ok"], reply
-              return reply
-
-          def check_service(client, installed, build, database, port):
-              version = layout.selected_version(installed)
-              assert version.name == build, version
-              health = client.get("/api/health").raise_for_status().json()
-              assert health["build_id"] == build and Path(health["db_path"]).samefile(database), health
-              assert health["manager"] == "on_demand" and health["provider"]["kind"] == "desktop", health
-              process = psutil.Process(health["pid"])
-              assert Path(process.exe()).samefile(layout.interpreter(version)), health
-              assert listeners(port) == {("127.0.0.1", process.pid)}, health
-              assert client.get("/tasks").raise_for_status().content == (version / "dashboard" / "index.html").read_bytes()
-              print(f"Serving {build} from PID {process.pid} on {client.base_url}", flush=True)
-              return process
-
-          def wait_for_exit(process):
-              try:
-                  process.wait(timeout=20)
-              except psutil.NoSuchProcess:
-                  pass
-              assert not process.is_running(), process
-
-          def exercise(payload, update, installed, env, data, database, port):
-              original, next_build = [layout.selected_version(folder).name for folder in (payload, update)]
-              assert original != next_build and not installed.exists() and not database.exists()
-              url = f"http://127.0.0.1:{port}"
-              run = partial(launcher, env=env, data=data, port=port)
-              with httpx.Client(base_url=url, headers={"Origin": url}, trust_env=False, timeout=30) as api:
-                  ready = run(payload, "aiteam-host", "desktop-window", "--executable",
-                              str(layout.executable(payload, "aiteam-host")), "--install")
-                  assert ready["url"] == url + "/tasks", ready
-                  old_api = check_service(api, installed, original, database, port)
-
-                  project = api.post("/api/projects", json={"name": "路径探针", "root_path": str(data)})
-                  project_id = project.raise_for_status().json()["data"]["id"]
-                  title = "更新与卸载必须保留这条任务"
-                  created = api.post(f"/api/projects/{project_id}/tasks", json={"title": title})
-                  task_id = created.raise_for_status().json()["data"]["id"]
-
-                  result = run(installed, "aiteam-app", "desktop", "update", "--payload", str(update), "--json")
-                  assert result["build_id"] == next_build, result
-                  new_api = check_service(api, installed, next_build, database, port)
-                  assert new_api.pid != old_api.pid
-                  wait_for_exit(old_api)
-                  assert int((data / "api_port.txt").read_text(encoding="utf-8")) == port
-                  task = api.get(f"/api/tasks/{task_id}").raise_for_status().json()["data"]
-                  assert task["title"] == title and task["project_id"] == project_id, task
-                  print(f"Update preserved the port and task {task_id}, and stopped PID {old_api.pid}", flush=True)
-
-              result = run(update, "aiteam-app", "desktop", "uninstall", "--installer", "--json")
-              assert not result["pending"] and result["removed"] > 0, result
-              wait_for_exit(new_api)
-              assert not listeners(port), f"Listener remained on {port}"
-              assert not (installed / "CURRENT").exists()
-              assert not any(layout.executable(installed, entry).exists() for entry in layout.ENTRIES)
-              assert not any((installed / "versions" / build).exists() for build in (original, next_build))
-              with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-                  row = db.execute("SELECT title, project_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-                  assert row == (title, project_id), row
-              print(f"Uninstall removed both programs, stopped PID {new_api.pid} and preserved {database}", flush=True)
-
-          stage = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "desktop-paths"
-          payload, update = stage / "payload", stage / "rehearsal"
-          username = "甲乙丙丁戊己庚辛壬癸 子丑寅卯辰巳午未申"
-          assert len(username) == 20 and username.count(" ") == 1
-          profile = Path(r"C:\Users") / username
-          profile.mkdir(exist_ok=False)
-          local = profile / "AppData" / "Local"
-          installed = local / "Programs" / "AI Team OS" / "desktop"
-          data = profile / "原数据"
-          scratch = profile / "Temp"
-          database = data / "desktop.db"
-          try:
-              for directory in (local, data, scratch):
-                  directory.mkdir(parents=True)
-              env = fixture_environment(profile, local, data, database, scratch)
-              with long_paths_disabled():
-                  verify_path_limit(profile)
-                  with closing(socket.socket()) as reservation:
-                      reservation.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                      reservation.bind(("127.0.0.1", 0))
-                      port = reservation.getsockname()[1]
-                      assert port >= 49152 and not listeners(port), port
-                      (data / "api_port.txt").write_text(f"{port}\n", encoding="utf-8")
-                  exercise(payload, update, installed, env, data, database, port)
-          except Exception:
-              log = data / "api-stderr.log"
-              if log.is_file():
-                  with log.open("rb") as stream:
-                      stream.seek(max(0, log.stat().st_size - 18000))
-                      print("api-stderr.log (tail)\n" + stream.read().decode("utf-8", "replace"), flush=True)
-              else:
-                  print(f"api-stderr.log was not created at {log}", flush=True)
-              raise
-          finally:
-              # The profile was created exclusively for this invocation.
-              shutil.rmtree(profile, ignore_errors=True)
+          mapfile -t targets <<'LIST'
+          tests/unit/services/test_codex_local_usage.py
+          tests/unit/services/test_codex_rollout_usage.py
+          tests/unit/services/test_codex_usage_journal.py
+          tests/unit/services/test_codex_usage_recorder.py
+          tests/unit/services/test_codex_usage_charges.py
+          tests/unit/storage/test_codex_usage_journal.py
+          tests/unit/test_backfill_codex_usage.py
+          tests/unit/api/test_codex_usage_capture.py
+          tests/unit/api/test_codex_stop_final_usage.py
+          tests/integration/test_codex_usage_upgrade.py
+          tests/unit/api/test_codex_windows_unsupported.py
+          tests/unit/cli/test_external_exec_cli.py::test_windows_reports_external_exec_unavailable_without_creating_a_spool
+          tests/unit/services/test_codex_exec_launch.py::test_windows_skips_redirected_launch_files_and_still_reads_known_tiers
+          tests/unit/desktop/test_resident_manager.py
+          tests/unit/test_windows_runtime_port.py
+          tests/unit/test_windows_hook_refusal.py
+          tests/unit/desktop/test_login_service.py::test_setup_can_leave_the_login_manager_untouched
+          tests/integration/test_codex_adapter_start.py
+          tests/unit/desktop/test_windows_path_budget.py
+          tests/unit/desktop/test_windows_command_path.py
+          tests/unit/desktop/test_packaged_diagnostics.py
+          tests/unit/desktop/test_installer_uninstall.py::test_windows_stages_first_install_in_a_short_sibling
+          tests/unit/desktop/test_installer_uninstall.py::test_installer_removes_a_legacy_windows_current
+          tests/unit/desktop/test_installer_uninstall.py::test_new_install_writes_current_with_lf_on_windows
+          tests/unit/desktop/test_versions.py::test_windows_staging_replaces_the_versions_component
+          LIST
+          python -m pytest "${targets[@]}" -q --tb=short -n auto --dist loadfile -p no:cacheprovider
