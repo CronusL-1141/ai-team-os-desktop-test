@@ -5,13 +5,14 @@ import os
 import shutil
 import sqlite3
 import stat
+import tempfile
 from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from aiteam import paths, runtime
+from aiteam import atomic_write, paths, runtime
 from aiteam.cli.app import app
 from aiteam.desktop import install, layout, removal, removal_processes
 from aiteam.desktop.layout import PackageError
@@ -61,6 +62,36 @@ class _WindowsStat:
 
 def _patch_file_operations(monkeypatch, **overrides):
     monkeypatch.setattr(removal, "os", SimpleNamespace(**(vars(os) | overrides)))
+
+
+def test_windows_stages_first_install_in_a_short_sibling(package, shell, monkeypatch):
+    original = removal.capture
+    observed = []
+
+    def capture(stage, *args, **kwargs):
+        observed.append(stage)
+        return original(stage, *args, **kwargs)
+
+    monkeypatch.setattr(install, "os", SimpleNamespace(**(vars(os) | {"name": "nt"})))
+    monkeypatch.setattr(removal, "capture", capture)
+    root = install.window_installation(shell, explicit=True)
+    stage, = observed
+    assert stage.parent == root.parent and len(stage.name) <= 8
+    assert not stage.exists() and layout.selected_version(root).name == package.name
+
+
+def test_new_install_writes_current_with_lf_on_windows(package, shell, monkeypatch):
+    # Given the platform's CRLF translation for text-mode writes.
+    if os.name != "nt":
+        def windows_text_file(*args, **kwargs):
+            kwargs.setdefault("newline", "\r\n")
+            return tempfile.NamedTemporaryFile(*args, **kwargs)
+
+        monkeypatch.setattr(atomic_write, "tempfile", SimpleNamespace(NamedTemporaryFile=windows_text_file))
+
+    # When the user installs from the medium, the marker has canonical bytes.
+    root = install.window_installation(shell, explicit=True)
+    assert (root / "CURRENT").read_bytes() == package.name.encode("ascii") + b"\n"
 
 
 @pytest.mark.parametrize("has_birthtime", [True, False], ids=["birthtime", "legacy-ctime"])
@@ -174,6 +205,22 @@ def test_installer_keeps_the_medium_until_the_program_can_be_removed(installed, 
     assert not (root / "CURRENT").exists()
     assert user_file.read_text() == "mine" and database.read_bytes() == before
     assert uninstall(success=True)["removed"] == 0
+
+
+def test_installer_removes_a_legacy_windows_current(installed, package, monkeypatch):
+    # Given the exact CRLF marker written by an older Windows first install.
+    root, database, _ = installed
+    marker = root / "CURRENT"
+    marker.write_bytes(package.name.encode("ascii") + b"\r\n")
+    original_database = database.read_bytes()
+    if os.name != "nt":
+        _patch_file_operations(monkeypatch, name="nt")
+
+    # When the user uninstalls from the installation medium, cleanup can finish.
+    result = uninstall(success=True)
+    assert result["removed"] > 0 and not result["kept"]
+    assert not marker.exists()
+    assert database.read_bytes() == original_database
 
 
 def test_unverified_files_cannot_authorize_removing_the_medium(installed):

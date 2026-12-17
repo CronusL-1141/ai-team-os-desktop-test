@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-
 WINDOWS_CLI = """
 import platform
 import runpy
