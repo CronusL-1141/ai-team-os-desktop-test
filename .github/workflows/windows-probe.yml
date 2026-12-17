@@ -1,0 +1,46 @@
+name: Windows probe
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compare path and handle metadata
+        shell: python
+        run: |
+          import os, shutil, sys, tempfile
+          from pathlib import Path
+          print(sys.version)
+          root = Path(tempfile.mkdtemp())
+          shutil.copy(sys.executable, root / "a.exe")
+          (root / "b.py").write_text("x", encoding="utf-8")
+          (root / "c.json").write_text("{}", encoding="utf-8")
+          names = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+          for path in sorted(root.iterdir()):
+              seen = os.stat(path, follow_symlinks=False)
+              with open(path, "rb") as stream:
+                  held = os.fstat(stream.fileno())
+              diff = [(n, getattr(seen, n), getattr(held, n)) for n in names if getattr(seen, n) != getattr(held, n)]
+              print(path.name, "DIFFERENT" if diff else "same", diff)
+      - name: Start the source service under a home with a non-ASCII name
+        shell: bash
+        run: |
+          python -m pip install -q -e .
+          home="$RUNNER_TEMP/本机 用户"; mkdir -p "$home"
+          export USERPROFILE="$(cygpath -w "$home")" AITEAM_API_PORT=18123
+          python -B -m aiteam.cli.app service start --json; echo "plain rc=$?"
+          PYTHONUTF8=1 python -B -m aiteam.cli.app service start --json; echo "utf8 rc=$?"
+          PYTHONUTF8=1 python -B -m aiteam.cli.app service status --json; echo "status rc=$?"
+          find "$home" -name '*.log' -exec tail -n 40 {} \;
+          true
