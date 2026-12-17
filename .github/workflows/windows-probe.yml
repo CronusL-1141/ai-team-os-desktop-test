@@ -1,157 +1,109 @@
-name: Verify Windows desktop startup and hook refusal
+name: Reproduce desktop update and adapter errors on the Windows candidate
 on: workflow_dispatch
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  probe:
+  reproduce:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [update, adapter]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      CASE_NAME: ${{ matrix.case }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12.10"
-      - name: Install the checked-out revision
-        run: python -m pip install -q -e ".[dev]"
-      - name: Check an isolated, standalone Windows hook
+          python-version: "3.12"
+      - name: Download the existing installer archive and verify its published SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17092396001/zip" > app.zip
+          echo 'e90237f7dfaf545c0f1158fd4426f8e3e356ad49d00e54b4cfc6bc87448a2069  app.zip' | sha256sum -c -
+      - run: python -m pip install -q -e ".[dev]"
+      - name: Reproduce one case using the installed native commands and capture errors
         shell: python
         run: |
-          """Run with Python 3.12 -I -S on Windows, passing the candidate checkout root."""
-          import errno
-          import http.client
-          import importlib.util
-          import socket
-          import sys
-          import time
+          import json, os, shutil, subprocess, sys, tempfile, zipfile
           from pathlib import Path
-          from urllib.error import URLError
+          sys.path.insert(0, str(Path.cwd()))
+          import pytest
+          import psutil
 
-          assert sys.platform == "win32"
-          assert not any(name == "aiteam" or name.startswith("aiteam.") for name in sys.modules)
-          checkout = Path.cwd().resolve()
-          sources = (
-              "src/aiteam/hooks/hook_core.py",
-              "plugin/hooks/hook_core.py",
-              "plugin/harness/codex/hooks/hook_core.py",
-          )
-          assert len({(checkout / source).read_bytes() for source in sources}) == 1
-          spec = importlib.util.spec_from_file_location("standalone_hook_core", checkout / sources[1])
-          core = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(core)
-          assert not any(name == "aiteam" or name.startswith("aiteam.") for name in sys.modules)
-
-          with socket.socket() as reservation:
-              reservation.bind(("127.0.0.1", 0))
-              port = reservation.getsockname()[1]
-          assert port != 8000
-          started = time.perf_counter()
-          try:
-              core.open_api(f"http://127.0.0.1:{port}/api/health", timeout=0.25)
-          except URLError as error:
-              assert isinstance(error.reason, ConnectionRefusedError) and error.reason.errno == errno.ECONNREFUSED, error
-              print(f"empty ephemeral port {port}: refused in {time.perf_counter() - started:.3f}s")
+          assert os.name == "nt" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+          root = Path(os.environ["RUNNER_TEMP"]).resolve()
+          with zipfile.ZipFile(root / "app.zip") as archive:
+              names = [name for name in archive.namelist() if name.lower().endswith("-setup.exe")]
+              assert len(names) == 1, archive.namelist()[:20]
+              installer = root / "candidate.exe"
+              with archive.open(names[0]) as src, installer.open("xb") as dest:
+                  shutil.copyfileobj(src, dest)
+          target = root / "ex"
+          subprocess.run(["7z", "x", "-tNsis", "-y", "-o" + str(target), "--", str(installer)], check=True)
+          payload, = [p.parent for p in target.rglob("aiteam-app.exe") if (p.parent / "CURRENT").is_file()]
+          build = (payload/"CURRENT").read_text().strip()
+          assert build == "v1.18.2-21594d62-57fb", build
+          os.environ.update(AITEAM_TEST_DESKTOP_PAYLOAD=str(payload), AITEAM_TEST_DESKTOP_FORMAT="nsis")
+          case = os.environ["CASE_NAME"]
+          if case == "update":
+              other = root / "next"
+              shutil.copytree(payload, other)
+              new = build + "-next"
+              directory = (other / "versions" / build).rename(other / "versions" / new)
+              manifest = directory / "build.json"
+              body = json.loads(manifest.read_bytes())
+              body["build_id"] = new
+              manifest.write_bytes((json.dumps(body, indent=2) + "\n").encode())
+              (other / "CURRENT").write_bytes((new + "\n").encode())
+              os.environ["AITEAM_TEST_DESKTOP_UPDATE"] = str(other)
+              test = "test_packaged_desktop.py::test_update_and_restore_real_programs_with_one_service_and_two_registered_roots"
           else:
-              raise AssertionError("empty port unexpectedly answered")
+              test = "test_desktop_released_install.py::test_released_claude_install_connects_only_selected_root_and_restores_source"
 
-          transport_error = TimeoutError("ordinary HTTP transport reached")
-
-
-          def intercepted_connect(_connection):
-              raise transport_error
-
-
-          http.client.HTTPConnection.connect = intercepted_connect
-          for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-              with socket.socket(family) as listener:
-                  listener.bind((address, 0))
-                  listener.listen()
-                  port = listener.getsockname()[1]
-                  assert port != 8000
-                  try:
-                      core.open_api(f"http://localhost:{port}/api/health", timeout=0.25)
-                  except URLError as error:
-                      assert error.reason is transport_error, error
-                      print(f"{family.name} listener at ephemeral port {port}: ordinary transport preserved")
-                  else:
-                      raise AssertionError("intercepted transport unexpectedly answered")
-      - name: Verify the path and open descriptor for a real Windows executable
-        shell: python
-        run: |
-          import hashlib, os, shutil, sys, tempfile
-          from pathlib import Path
-          from aiteam.desktop import removal
-
-          assert os.name == "nt"
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
-              root = Path(tmp).resolve()
-              exe = root / "launcher.exe"
-              shutil.copyfile(sys.executable, exe)
-              before = exe.stat(follow_symlinks=False)
-              with exe.open("rb") as stream:
-                  opened = os.fstat(stream.fileno())
-                  expected = hashlib.file_digest(stream, "sha256").hexdigest()
-              for key in ("st_mode", "st_ctime_ns", "st_birthtime_ns", "st_dev", "st_ino"):
-                  print(key, getattr(before, key), getattr(opened, key))
-              assert removal._digest(root, exe, before) == expected
-              other = root / "other.exe"
-              shutil.copy2(exe, other)
-              other.replace(exe)
-              try:
-                  removal._digest(root, exe, before)
-              except OSError:
-                  print("Replaced file refused")
-              else:
-                  raise AssertionError("unexpected file accepted")
-      - name: Check legacy pipes, installation and release fixtures
-        run: >-
-          python -m pytest -q
-          tests/unit/desktop/test_installer_uninstall.py::test_installer_records_executable_with_windows_path_and_handle_metadata
-          tests/unit/desktop/test_release_fixture_encoding.py
-          tests/unit/test_cli_windows_streams.py
-          tests/unit/test_windows_runtime_port.py
-          tests/unit/test_windows_hook_refusal.py
-      - name: Start and stop the real service through cp1252 pipes under an isolated Unicode home
-        shell: python
-        run: |
-          import json, os, socket, subprocess, sys, tempfile
-          from pathlib import Path
-
-          assert os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
-              home = Path(tmp).resolve() / "\u672c\u673a \u7528\u6237"
-              data = home / "state"
-              data.mkdir(parents=True)
-              db = data / "desktop.db"
-              with socket.socket() as sock:
-                  sock.bind(("127.0.0.1", 0))
-                  port = sock.getsockname()[1]
-              assert port != 8000
-              (data / "api_port.txt").write_text(str(port), encoding="ascii")
-              env = {key: value for key, value in os.environ.items()
-                     if not key.startswith(("AITEAM_", "CLAUDE_", "CODEX_", "PYTHON"))}
-              env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
-                         AITEAM_DATA_DIR=str(data), AITEAM_DB_PATH=str(db), CLAUDE_CONFIG_DIR=str(home / "cc"),
-                         CODEX_HOME=str(home / "codex"), FASTMCP_CHECK_FOR_UPDATES="off",
-                         PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict", NO_PROXY="*")
-
-              def invoke(module, command):
-                  result = subprocess.run([sys.executable, "-B", "-m", module, "service", command, "--json"],
-                                          cwd=home, env=env, capture_output=True, timeout=120)
-                  print(module, command, "rc", result.returncode)
-                  if result.returncode:
-                      raise RuntimeError(ascii((result.stdout[-800:], result.stderr[-1500:])))
-                  reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
-                  assert reply["ok"], ascii(reply)
-                  if command != "stop":
-                      assert reply["state"] == "running" and reply["port"] == port, ascii(reply)
-                      assert Path(reply["db_path"]).samefile(db), ascii(reply)
-                  return reply
-
-              try:
-                  first = invoke("aiteam.cli.app", "start")
-                  assert invoke("aiteam", "status")["pid"] == first["pid"]
-              finally:
-                  invoke("aiteam.cli.app", "stop")
+          # Only inspect the disposable fixture. Do not connect to its service during handoff.
+          tmp = Path(tempfile.gettempdir()).resolve()
+          original_run = subprocess.run
+          def capture(*args, **kwargs):
+              argv = args[0] if args else kwargs.get("args")
+              env = kwargs.get("env") or {}
+              data = env.get("AITEAM_DATA_DIR")
+              if not data or not isinstance(argv, (list, tuple)) or not argv or Path(argv[0]).name != "aiteam-app.exe":
+                  return original_run(*args, **kwargs)
+              directory = Path(data).resolve()
+              assert directory.is_relative_to(tmp) and directory == Path(env["USERPROFILE"]).resolve() / "原数据", directory
+              log = directory / "api-stderr.log"
+              offset = log.stat().st_size if log.is_file() else 0
+              result = original_run(*args, **kwargs)
+              if result.returncode:
+                  print("candidate failure", argv[:3], "rc", result.returncode, flush=True)
+                  for name in ("stdout", "stderr"):
+                      print(name, ascii(getattr(result, name)[-3500:]), flush=True)
+                  if log.is_file():
+                      with log.open("rb") as stream:
+                          stream.seek(max(offset, log.stat().st_size - 10000))
+                          print("api-stderr new", ascii(stream.read(10000)), flush=True)
+                      with log.open("rb") as stream:
+                          stream.seek(max(0, log.stat().st_size - 6000))
+                          print("api-stderr tail", stream.read(6000).decode("utf-8","replace"), flush=True)
+                  marker = directory / "api_port.txt"
+                  if marker.is_file():
+                      port = int(marker.read_text().strip())
+                      assert port != 8000
+                      print("rows",[(c.status,c.pid) for c in psutil.net_connections(kind="tcp")
+                                    if c.laddr and c.laddr.port == port], flush=True)
+              return result
+          subprocess.run = capture
+          sys.exit(pytest.main(["-s", "-vv", "--tb=short", "-o", "hard_timeout=900",
+                                "tests/integration/" + test]))
