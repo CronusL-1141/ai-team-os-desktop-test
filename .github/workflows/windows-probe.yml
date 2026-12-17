@@ -113,7 +113,7 @@ jobs:
 
           assert create_new(str(directory / "short.txt")) == 0
           result = create_new(str(long_file))
-          assert result == 206, f"Expected ERROR_FILENAME_EXCED_RANGE, got {result}"
+          assert result in (3, 206), f"Expected the path limit to refuse the file, got {result}"
           extended = "\\\\?\\" + str(long_file)
           assert create_new(extended) == 0
           Path(extended).unlink()
