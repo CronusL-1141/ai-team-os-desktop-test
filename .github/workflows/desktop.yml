@@ -137,6 +137,11 @@ jobs:
           python -m desktop.packaging --target "$TARGET" --signing "$SIGNING" --shell desktop/shell \
             --payload "$RUNNER_TEMP/desktop/payload" --output "$RUNNER_TEMP/desktop/installers" \
             --tauri-cli "$RUNNER_TEMP/desktop/tools/node_modules/@tauri-apps/cli/tauri.js"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: untested-${{ matrix.target }}
+          path: ${{ runner.temp }}/desktop/installers/
+          if-no-files-found: error
       - name: Extract each final installer and exercise its installed entry points
         env:
           AITEAM_TEST_DESKTOP_LEGACY_TAG: ${{ vars.AITEAM_TEST_DESKTOP_LEGACY_TAG }}

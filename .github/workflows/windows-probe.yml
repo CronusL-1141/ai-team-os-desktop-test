@@ -1,43 +1,157 @@
-name: Windows probe
+name: Verify Windows desktop startup and hook refusal
 on: workflow_dispatch
 permissions:
   contents: read
-env:
-  PYTHONUTF8: "0"
+
 jobs:
-  suite:
+  probe:
     runs-on: windows-2025
-    timeout-minutes: 240
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12.10"
-      - run: python -m pip install -q -e ".[dev]"
-      - name: Whole suite
-        shell: bash
-        run: python -X utf8 -m pytest tests/ -m "not load_sensitive" -q --tb=short -n auto --dist loadfile --junitxml=junit/windows.xml > suite.log 2>&1; code=$?; tail -c 60000 suite.log; exit $code
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-suite
-          path: |
-            suite.log
-            junit/windows.xml
-  lifecycle:
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12.10"
-      - name: Source install, update from the previous release and rollback
-        shell: bash
-        run: python scripts/check_install_lifecycle.py --autostart
+      - name: Install the checked-out revision
+        run: python -m pip install -q -e ".[dev]"
+      - name: Check an isolated, standalone Windows hook
+        shell: python
+        run: |
+          """Run with Python 3.12 -I -S on Windows, passing the candidate checkout root."""
+          import errno
+          import http.client
+          import importlib.util
+          import socket
+          import sys
+          import time
+          from pathlib import Path
+          from urllib.error import URLError
+
+          assert sys.platform == "win32"
+          assert not any(name == "aiteam" or name.startswith("aiteam.") for name in sys.modules)
+          checkout = Path.cwd().resolve()
+          sources = (
+              "src/aiteam/hooks/hook_core.py",
+              "plugin/hooks/hook_core.py",
+              "plugin/harness/codex/hooks/hook_core.py",
+          )
+          assert len({(checkout / source).read_bytes() for source in sources}) == 1
+          spec = importlib.util.spec_from_file_location("standalone_hook_core", checkout / sources[1])
+          core = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(core)
+          assert not any(name == "aiteam" or name.startswith("aiteam.") for name in sys.modules)
+
+          with socket.socket() as reservation:
+              reservation.bind(("127.0.0.1", 0))
+              port = reservation.getsockname()[1]
+          assert port != 8000
+          started = time.perf_counter()
+          try:
+              core.open_api(f"http://127.0.0.1:{port}/api/health", timeout=0.25)
+          except URLError as error:
+              assert isinstance(error.reason, ConnectionRefusedError) and error.reason.errno == errno.ECONNREFUSED, error
+              print(f"empty ephemeral port {port}: refused in {time.perf_counter() - started:.3f}s")
+          else:
+              raise AssertionError("empty port unexpectedly answered")
+
+          transport_error = TimeoutError("ordinary HTTP transport reached")
+
+
+          def intercepted_connect(_connection):
+              raise transport_error
+
+
+          http.client.HTTPConnection.connect = intercepted_connect
+          for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+              with socket.socket(family) as listener:
+                  listener.bind((address, 0))
+                  listener.listen()
+                  port = listener.getsockname()[1]
+                  assert port != 8000
+                  try:
+                      core.open_api(f"http://localhost:{port}/api/health", timeout=0.25)
+                  except URLError as error:
+                      assert error.reason is transport_error, error
+                      print(f"{family.name} listener at ephemeral port {port}: ordinary transport preserved")
+                  else:
+                      raise AssertionError("intercepted transport unexpectedly answered")
+      - name: Verify the path and open descriptor for a real Windows executable
+        shell: python
+        run: |
+          import hashlib, os, shutil, sys, tempfile
+          from pathlib import Path
+          from aiteam.desktop import removal
+
+          assert os.name == "nt"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              root = Path(tmp).resolve()
+              exe = root / "launcher.exe"
+              shutil.copyfile(sys.executable, exe)
+              before = exe.stat(follow_symlinks=False)
+              with exe.open("rb") as stream:
+                  opened = os.fstat(stream.fileno())
+                  expected = hashlib.file_digest(stream, "sha256").hexdigest()
+              for key in ("st_mode", "st_ctime_ns", "st_birthtime_ns", "st_dev", "st_ino"):
+                  print(key, getattr(before, key), getattr(opened, key))
+              assert removal._digest(root, exe, before) == expected
+              other = root / "other.exe"
+              shutil.copy2(exe, other)
+              other.replace(exe)
+              try:
+                  removal._digest(root, exe, before)
+              except OSError:
+                  print("Replaced file refused")
+              else:
+                  raise AssertionError("unexpected file accepted")
+      - name: Check legacy pipes, installation and release fixtures
+        run: >-
+          python -m pytest -q
+          tests/unit/desktop/test_installer_uninstall.py::test_installer_records_executable_with_windows_path_and_handle_metadata
+          tests/unit/desktop/test_release_fixture_encoding.py
+          tests/unit/test_cli_windows_streams.py
+          tests/unit/test_windows_runtime_port.py
+          tests/unit/test_windows_hook_refusal.py
+      - name: Start and stop the real service through cp1252 pipes under an isolated Unicode home
+        shell: python
+        run: |
+          import json, os, socket, subprocess, sys, tempfile
+          from pathlib import Path
+
+          assert os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              home = Path(tmp).resolve() / "\u672c\u673a \u7528\u6237"
+              data = home / "state"
+              data.mkdir(parents=True)
+              db = data / "desktop.db"
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  port = sock.getsockname()[1]
+              assert port != 8000
+              (data / "api_port.txt").write_text(str(port), encoding="ascii")
+              env = {key: value for key, value in os.environ.items()
+                     if not key.startswith(("AITEAM_", "CLAUDE_", "CODEX_", "PYTHON"))}
+              env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+                         AITEAM_DATA_DIR=str(data), AITEAM_DB_PATH=str(db), CLAUDE_CONFIG_DIR=str(home / "cc"),
+                         CODEX_HOME=str(home / "codex"), FASTMCP_CHECK_FOR_UPDATES="off",
+                         PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict", NO_PROXY="*")
+
+              def invoke(module, command):
+                  result = subprocess.run([sys.executable, "-B", "-m", module, "service", command, "--json"],
+                                          cwd=home, env=env, capture_output=True, timeout=120)
+                  print(module, command, "rc", result.returncode)
+                  if result.returncode:
+                      raise RuntimeError(ascii((result.stdout[-800:], result.stderr[-1500:])))
+                  reply = json.loads(result.stdout.decode("utf-8", errors="strict"))
+                  assert reply["ok"], ascii(reply)
+                  if command != "stop":
+                      assert reply["state"] == "running" and reply["port"] == port, ascii(reply)
+                      assert Path(reply["db_path"]).samefile(db), ascii(reply)
+                  return reply
+
+              try:
+                  first = invoke("aiteam.cli.app", "start")
+                  assert invoke("aiteam", "status")["pid"] == first["pid"]
+              finally:
+                  invoke("aiteam.cli.app", "stop")

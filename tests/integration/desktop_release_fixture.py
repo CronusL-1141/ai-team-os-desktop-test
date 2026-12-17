@@ -30,9 +30,13 @@ sys.path.insert(0, str(source / "src"))
 def isolated(event, args):
     if event == "subprocess.Popen":
         # Model a machine without Git or the Claude CLI visible to the old installers.
-        if args[0] in ("git", "claude"):
-            raise FileNotFoundError(args[0])
-        raise AssertionError((event, args[0]))
+        executable, command = args[:2]
+        # Windows audits list2cmdline(argv) with no explicit executable.
+        if executable is None and isinstance(command, str):
+            executable = command.partition(" ")[0]
+        if executable in ("git", "claude"):
+            raise FileNotFoundError(executable)
+        raise AssertionError((event, executable))
     if event in ("socket.connect", "socket.getaddrinfo", "os.system", "os.exec"):
         raise AssertionError(event)
 

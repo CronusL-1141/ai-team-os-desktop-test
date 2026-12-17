@@ -2,6 +2,7 @@
 
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 from integration import desktop_release_fixture
@@ -55,3 +56,35 @@ def test_archived_release_registers_unicode_paths_through_cp1252_pipe(tmp_path, 
     assert release.source == home / "发布源码"
     (registration,) = home.rglob("_editable_impl_ai_team_os.pth")
     assert registration.read_text(encoding="utf-8").splitlines() == [str(release.source / "src")]
+
+
+def test_release_audit_only_models_missing_git_and_claude(tmp_path):
+    source = tmp_path / "archive"
+    package = source / "src/aiteam"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (source / "scripts").mkdir()
+    (source / "scripts/codex_adapter.py").write_text('''
+import sys
+
+def install(*args, **kwargs):
+    for executable, command, expected in [
+        ("git", ["git", "status"], FileNotFoundError),
+        (None, 'claude mcp add-json --scope user "name with spaces"', FileNotFoundError),
+        (None, 'git rev-parse HEAD', FileNotFoundError),
+        (None, 'git-helper status', AssertionError),
+        (None, 'cmd /c claude', AssertionError),
+        ("other", 'claude mcp', AssertionError),
+        (None, '', AssertionError),
+    ]:
+        try:
+            sys.audit("subprocess.Popen", executable, command, None, None)
+        except expected:
+            continue
+        raise AssertionError("subprocess was allowed")
+    return 0
+''', encoding="utf-8")
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC") if key in os.environ}
+    program = SimpleNamespace(home=tmp_path, work=tmp_path, prefix=[], env=env | home_env(tmp_path), url="")
+    release = desktop_release_fixture.ReleasedInstall(source, Path(sys.executable), "0.0.1")
+    release.populate(program, "codex", tmp_path / "codex")
