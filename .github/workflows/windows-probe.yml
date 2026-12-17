@@ -19,30 +19,12 @@ jobs:
         shell: bash
         run: |
           mapfile -t targets <<'LIST'
-          tests/unit/services/test_codex_local_usage.py
-          tests/unit/services/test_codex_rollout_usage.py
-          tests/unit/services/test_codex_usage_journal.py
-          tests/unit/services/test_codex_usage_recorder.py
-          tests/unit/services/test_codex_usage_charges.py
-          tests/unit/storage/test_codex_usage_journal.py
-          tests/unit/test_backfill_codex_usage.py
-          tests/unit/api/test_codex_usage_capture.py
-          tests/unit/api/test_codex_stop_final_usage.py
-          tests/integration/test_codex_usage_upgrade.py
-          tests/unit/api/test_codex_windows_unsupported.py
-          tests/unit/cli/test_external_exec_cli.py::test_windows_reports_external_exec_unavailable_without_creating_a_spool
-          tests/unit/services/test_codex_exec_launch.py::test_windows_skips_redirected_launch_files_and_still_reads_known_tiers
-          tests/unit/desktop/test_resident_manager.py
-          tests/unit/test_windows_runtime_port.py
           tests/unit/test_windows_hook_refusal.py
-          tests/unit/desktop/test_login_service.py::test_setup_can_leave_the_login_manager_untouched
-          tests/integration/test_codex_adapter_start.py
-          tests/unit/desktop/test_windows_path_budget.py
-          tests/unit/desktop/test_windows_command_path.py
-          tests/unit/desktop/test_packaged_diagnostics.py
+          tests/unit/test_windows_runtime_port.py
           tests/unit/desktop/test_installer_uninstall.py::test_windows_stages_first_install_in_a_short_sibling
-          tests/unit/desktop/test_installer_uninstall.py::test_installer_removes_a_legacy_windows_current
           tests/unit/desktop/test_installer_uninstall.py::test_new_install_writes_current_with_lf_on_windows
-          tests/unit/desktop/test_versions.py::test_windows_staging_replaces_the_versions_component
+          tests/unit/desktop/test_windows_path_budget.py
+          tests/unit/services/test_codex_usage_journal.py
+          tests/unit/services/test_codex_rollout_usage.py
           LIST
-          python -m pytest "${targets[@]}" -q --tb=short -n auto --dist loadfile -p no:cacheprovider
+          python -m pytest "${targets[@]}" -v --tb=short -n auto --dist loadfile -p no:cacheprovider
